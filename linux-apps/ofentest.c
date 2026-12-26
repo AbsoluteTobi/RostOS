@@ -106,6 +106,18 @@ int main(void) {
     sprintf(pf, "/proc/self/fd/%d", mf); int ro = open(pf, O_RDONLY); char *l = mmap(0, 8192, PROT_READ, MAP_SHARED, ro, 0);
     ok = ro >= 0 && l != MAP_FAILED; if (ok) { w[5000] = 42; ok = l[5000] == 42; }
     pruefe(ok, "memfd ueber /proc/self/fd oeffnen");
+
+    // umbenennen: vorhandene Datei ersetzen, Ziel in einem offenen Ordner, NOREPLACE, Ordner mit offener Datei
+    int u = open(F "a", O_CREAT | O_RDWR | O_TRUNC, 0644), q2 = open(F "b", O_CREAT | O_RDWR | O_TRUNC, 0644); write(u, "neu", 3); write(q2, "alt", 3); close(q2);
+    ok = rename(F "a", F "b") == 0; close(u); u = open(F "b", O_RDONLY); memset(b, 0, 9); read(u, b, 9); close(u);
+    pruefe(ok && !strcmp(b, "neu") && access(F "a", F_OK) != 0, "umbenennen ersetzt die alte Datei");
+    mkdir("/tmp/od", 0755); int od = open("/tmp/od", O_RDONLY | O_DIRECTORY); u = open(F "a", O_CREAT | O_RDWR, 0644); close(u);
+    n1 = syscall(316, AT_FDCWD, F "a", AT_FDCWD, F "b", 1); n2 = errno; n3 = renameat(AT_FDCWD, F "b", od, "ziel");
+    pruefe(n1 == -1 && n2 == EEXIST && n3 == 0 && access("/tmp/od/ziel", F_OK) == 0 && faccessat(od, "ziel", F_OK, 0) == 0, "renameat in einen offenen Ordner");
+    u = open("/tmp/od/ziel", O_RDWR); n1 = rename("/tmp/od", "/tmp/oe"); pwrite(u, "N", 1, 0); close(u); u = open("/tmp/oe/ziel", O_RDONLY); memset(b, 0, 9); read(u, b, 9); close(u);
+    n2 = rename("/tmp/oe", "/tmp/oe/x"); n3 = errno; mkdir("/tmp/of", 0755); u = open("/tmp/of/x", O_CREAT | O_RDWR, 0644); close(u); n4 = rename("/tmp/oe", "/tmp/of"); n5 = errno;
+    pruefe(n1 == 0 && !strcmp(b, "Neu") && access("/tmp/od", F_OK) != 0 && n2 == -1 && n3 == EINVAL && n4 == -1 && n5 == ENOTEMPTY, "Ordner mit offener Datei umbenennen");
+    close(od); unlink("/tmp/oe/ziel"); unlink("/tmp/of/x"); rmdir("/tmp/oe"); rmdir("/tmp/of"); unlink(F "a");
     puts(fehler ? "FEHLER gefunden" : "Alles in Ordnung");
     return fehler != 0;
 }

@@ -839,7 +839,13 @@ pub fn clear_tmp() -> usize {
 
 /// Datei oder Ordner umbenennen bzw. verschieben (Ordner samt Inhalt).
 /// Es werden nur Verzeichniseintraege geaendert, keine Daten kopiert.
-pub fn rename(from: &str, to: &str) -> Result<(), &'static str> {
+pub fn rename(from: &str, to: &str) -> Result<(), &'static str> { rename_opt(from, to, false) }
+
+/// Wie rename, ersetzt aber eine vorhandene Datei (oder einen leeren Ordner) in einem Schritt.
+/// So speichern Linux-Programme: neu schreiben, dann ueber die alte Datei umbenennen.
+pub fn rename_over(from: &str, to: &str) -> Result<(), &'static str> { rename_opt(from, to, true) }
+
+fn rename_opt(from: &str, to: &str, over: bool) -> Result<(), &'static str> {
     let from = normalize(from)?;
     let to = normalize(to)?;
     if from == "/" { return Err("Wurzel kann nicht umbenannt werden"); }
@@ -848,12 +854,18 @@ pub fn rename(from: &str, to: &str) -> Result<(), &'static str> {
     if to.starts_with(&from_prefix) { return Err("Ordner kann nicht in sich selbst verschoben werden"); }
     with(|f| {
         let fs = f.as_mut().ok_or("Kein Dateisystem")?;
-        if !fs.entries.contains_key(&from) { return Err("Nicht gefunden"); }
-        if fs.entries.contains_key(&to) { return Err("Name existiert bereits"); }
+        let dir = fs.entries.get(&from).ok_or("Nicht gefunden")?.dir;
+        if let Some(old) = fs.entries.get(&to) {
+            if !over { return Err("Name existiert bereits"); }
+            if old.dir != dir { return Err("Datei und Ordner lassen sich nicht ersetzen"); }
+            let inside = alloc::format!("{}/", to);
+            if fs.entries.range(inside.clone()..).next().map_or(false, |(k, _)| k.starts_with(&inside)) { return Err("Ordner ist nicht leer"); }
+        }
         match fs.entries.get(&parent(&to)) {
             Some(e) if e.dir => {}
             _ => return Err("Zielordner nicht gefunden"),
         }
+        if let Some(e) = fs.entries.remove(&to) { fs.pending.extend(e.extents); fs.cache_drop(&to); }
         let keys: Vec<String> = fs.entries.keys()
             .filter(|k| **k == from || k.starts_with(&from_prefix))
             .cloned().collect();

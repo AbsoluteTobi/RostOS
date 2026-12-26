@@ -6,7 +6,7 @@ extern crate alloc;
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed};
 
-pub const VERSION: &str = "RostOS 0.9.43";
+pub const VERSION: &str = "RostOS 0.9.44";
 
 /// Uhr oben mit Sekunden
 pub static CLOCK_SECONDS: AtomicBool = AtomicBool::new(false);

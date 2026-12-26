@@ -99,7 +99,8 @@ Benoetigt: Rust (stable reicht), `nasm`, `binutils`, `gnu-efi`, `mtools`, `dosfs
 `fdisk`, zum Testen `qemu-system-x86` und `ovmf`.
 
 ```bash
-sudo apt install nasm binutils gnu-efi mtools dosfstools fdisk qemu-system-x86 ovmf
+sudo apt install nasm binutils gnu-efi mtools dosfstools fdisk qemu-system-x86 ovmf \
+  zstd unzip bzip2 mawk fonts-liberation fonts-dejavu-core
 ./build.sh       # erzeugt build/rostos.img (startet per BIOS UND UEFI)
 ./run.sh         # QEMU mit klassischem BIOS
 ./run-uefi.sh    # QEMU mit UEFI-Firmware
@@ -366,6 +367,20 @@ RostOS-Kernel beantwortet ihre Systemaufrufe so, wie Linux es tun würde (ähnli
   mehr der Adressraum aus.
 - **0.9.42:** `stat`/`access` sehen auch die virtuellen Dateien (`/etc/passwd`, `/etc/shells`,
   `/proc/cpuinfo` …).
+- **Neu in 0.9.44: Firefox.** Startmenü → LINUX → **Firefox**. Beim ersten Start lädt RostOS
+  Firefox ESR und seine Bibliotheken von conda-forge (rund 160 MB), prüft jede Datei gegen eine
+  SHA-256-Summe aus dem Image und richtet alles in `/usr/lib/firefox` ein (rund 410 MB).
+  Nötig: Internet per Kabel, eine RostFS-Platte mit 900 MB frei, besser 4 GB RAM oder mehr.
+  Bricht das Laden ab, einfach noch einmal starten. Profil: `/home/.firefox`, Downloads:
+  `/home/Downloads`. Paketliste neu erzeugen: `tools/firefox-liste.py`.
+  Grenzen: Software-Darstellung (kein Grafiktreiber), kein Ton, Oberfläche englisch,
+  **Firefox-Sandbox aus** (RostOS hat noch keinen seccomp-Filter) – Firefox weist selbst darauf hin.
+  Dafür neu im Fenstermanager: Unterflächen, Menüs (`xdg_popup`), Zwischenablage zwischen
+  Wayland-Programmen, rechte/mittlere Maustaste, nur geänderte Bereiche werden neu gezeichnet.
+- **0.9.44, Korrekturen:** `rename` ersetzt eine vorhandene Datei in einem Schritt (so speichern
+  die meisten Programme) und beachtet Ordner-Handles (`mv datei ordner/` legte Dateien im
+  falschen Ordner ab); `statfs` konnte das System abstürzen lassen; die Zusatzkerne liefen mit
+  abgeschaltetem CPU-Cache; `awk` startete nicht. Test: `ofentest`.
 - Noch nicht: IPv6, GPU-Beschleunigung,
   Programme an fester niedriger Adresse (kein PIE).
 - Ohne freie Festplatte legt RostOS ein **RAM-Dateisystem** an (alles läuft, ist aber nach

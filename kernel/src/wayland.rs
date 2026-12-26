@@ -121,7 +121,14 @@ enum Obj {
     Output,
     Subcompositor,
     DataDeviceManager,
+    /// Zwischenablage: Angebot eines Programms (Formate stehen in Client.sources), Geraet, Angebot
+    /// an ein anderes Programm (mit der Nummer der Zwischenablage, zu der es gehoert)
+    DataSource,
+    DataDevice,
+    DataOffer(u64),
     DecoManager,
+    KdeDecoManager,
+    KdeDeco,
     TextInputMgr,
     /// zxdg_toplevel_decoration_v1 zum Fenster (Toplevel-Objekt)
     Decoration { toplevel: u32 },
@@ -186,7 +193,7 @@ impl Place {
 
 struct Popup { id: u32, xdg: u32, surf: u32, parent: u32, x: i32, y: i32, w: i32, h: i32, grab: bool, configured: bool }
 
-const GLOBALS: [(&str, u32); 9] = [
+const GLOBALS: [(&str, u32); 10] = [
     ("wl_compositor", 4),
     ("wl_shm", 1),
     ("xdg_wm_base", 2),
@@ -198,9 +205,28 @@ const GLOBALS: [(&str, u32); 9] = [
     ("zxdg_decoration_manager_v1", 1),
     // Texteingabe (Eingabemethoden): nur vorhanden, Tasten kommen normal ueber wl_keyboard
     ("zwp_text_input_manager_v1", 1),
+    // dasselbe wie zxdg_decoration, aber fuer GTK-Programme (Firefox), die nur dieses kennen
+    ("org_kde_kwin_server_decoration_manager", 1),
 ];
 
+/// Wuensche an die gemeinsame Zwischenablage; der Fenstermanager erledigt sie nach dem Programm
+enum ClipReq { Set(u32), Gone(u32), Receive(u64, String, OpenFile) }
+
+/// Was gerade kopiert ist. Der Inhalt bleibt beim Programm und wird erst beim Einfuegen geholt.
+#[derive(Default)]
+struct Clip { seq: u64, owner: u64, source: u32, mimes: Vec<String> }
+
 struct Client {
+    /// eindeutige Nummer des Programms
+    uid: u64,
+    /// Formate je wl_data_source
+    sources: BTreeMap<u32, Vec<String>>,
+    devices: Vec<u32>,
+    clip_req: Vec<ClipReq>,
+    /// Stand der Zwischenablage, den das Programm kennt
+    clip_seen: u64,
+    /// naechste vom Fenstermanager vergebene Objektnummer
+    next_id: u32,
     rx: usize,
     tx: usize,
     inbuf: Vec<u8>,
@@ -370,6 +396,7 @@ impl Client {
                     7 => Obj::DataDeviceManager,
                     8 => Obj::DecoManager,
                     9 => Obj::TextInputMgr,
+                    10 => { ev(self, nid, 0, &A::new().u(2).0); Obj::KdeDecoManager } // default_mode: Rahmen vom System
                     _ => Obj::Unknown,
                 };
                 self.objs.insert(nid, o);
@@ -566,10 +593,33 @@ impl Client {
                 _ => {}
             },
             Obj::DataDeviceManager => match op {
-                0 => { let n = m.u32(); self.objs.insert(n, Obj::Stub(1)); } // wl_data_source: destroy = 1
-                1 => { let n = m.u32(); self.objs.insert(n, Obj::Stub(2)); } // wl_data_device: release = 2
+                0 => { let n = m.u32(); self.objs.insert(n, Obj::DataSource); self.sources.insert(n, Vec::new()); }
+                1 => { let n = m.u32(); self.objs.insert(n, Obj::DataDevice); self.devices.push(n); self.clip_seen = 0; }
                 _ => {}
             },
+            Obj::DataSource => match op {
+                0 => { let t = m.string(); if let Some(v) = self.sources.get_mut(&id) { if v.len() < 64 { v.push(t); } } } // offer
+                1 => { self.sources.remove(&id); self.clip_req.push(ClipReq::Gone(id)); self.delete(id); }
+                _ => {}
+            },
+            Obj::DataDevice => match op {
+                // Ziehen mit der Maus gibt es noch nicht: gleich absagen, sonst wartet das Programm
+                0 => { let src = m.u32(); if src != 0 { ev(self, src, 2, &[]); } }
+                1 => { let src = m.u32(); self.clip_req.push(ClipReq::Set(src)); }
+                2 => { self.devices.retain(|d| *d != id); self.delete(id); }
+                _ => {}
+            },
+            Obj::DataOffer(seq) => match op {
+                1 => { let t = m.string(); if let Some(fl) = self.fds.pop_front() { self.clip_req.push(ClipReq::Receive(seq, t, fl)); } }
+                2 => { self.objs.remove(&id); }
+                _ => {}
+            },
+            Obj::KdeDecoManager => if op == 0 { // create(new_id, surface): Rahmen vom System (2)
+                let n = m.u32();
+                self.objs.insert(n, Obj::KdeDeco);
+                ev(self, n, 0, &A::new().u(2).0);
+            },
+            Obj::KdeDeco => if op == 0 { self.delete(id); } else { ev(self, id, 0, &A::new().u(2).0); },
             Obj::DecoManager => match op {
                 0 => self.delete(id),
                 1 => { // get_toplevel_decoration(new_id, toplevel)
@@ -946,16 +996,19 @@ pub fn task() {
     crate::klog::log("Wayland: Fenstermanager bereit (/run/wayland-0)");
     let mut clients: Vec<Client> = Vec::new();
     let mut last_frame = crate::idt::ticks();
+    let (mut uid, mut clip) = (0u64, Clip::default());
     loop {
         while let Some((rx, tx, pid)) = linux::k_accept(listen) {
             crate::klog::log(&alloc::format!("Wayland: Programm {} verbunden", pid));
             let mut objs = BTreeMap::new();
             objs.insert(1, Obj::Display);
-            clients.push(Client { rx, tx, inbuf: Vec::new(), fds: VecDeque::new(), objs, files: Vec::new(), surfs: BTreeMap::new(), regions: BTreeMap::new(), popups: Vec::new(), dirty: BTreeMap::new(), outputs: Vec::new(), serial: 0, out: Vec::new(), out_fds: Vec::new(), pending_frames: Vec::new(), pointers: Vec::new(), keyboards: Vec::new(), seats: BTreeMap::new(), pfocus: None, kfocus: None, pdown: 0, mouse: (0, 0), mods: (0, 0), geom: BTreeMap::new(), dead: false });
+            uid += 1;
+            clients.push(Client { uid, sources: BTreeMap::new(), devices: Vec::new(), clip_req: Vec::new(), clip_seen: 0, next_id: 0xFF00_0000, rx, tx, inbuf: Vec::new(), fds: VecDeque::new(), objs, files: Vec::new(), surfs: BTreeMap::new(), regions: BTreeMap::new(), popups: Vec::new(), dirty: BTreeMap::new(), outputs: Vec::new(), serial: 0, out: Vec::new(), out_fds: Vec::new(), pending_frames: Vec::new(), pointers: Vec::new(), keyboards: Vec::new(), seats: BTreeMap::new(), pfocus: None, kfocus: None, pdown: 0, mouse: (0, 0), mods: (0, 0), geom: BTreeMap::new(), dead: false });
         }
         let now = crate::idt::ticks();
         let frame_due = now - last_frame >= 16;
         if frame_due { last_frame = now; }
+        for n in 0..clients.len() { clipboard(&mut clients, n, &mut clip); }
         for c in clients.iter_mut() {
             let (data, files, alive) = linux::k_read(c.rx);
             c.inbuf.extend_from_slice(&data);
@@ -1003,11 +1056,51 @@ pub fn task() {
                 with(|ws, _| for w in ws.iter_mut() { if keys.contains(&w.key) { w.gone = true; } });
                 linux::k_close(c.rx, c.tx);
                 for f in c.files.into_iter().flatten() { linux::k_close_file(f.0); }
-                for f in c.fds { linux::k_close_file(f); }
+                for f in c.fds.into_iter().chain(c.out_fds) { linux::k_close_file(f); }
+                for q in c.clip_req { if let ClipReq::Receive(_, _, f) = q { linux::k_close_file(f); } }
+                if clip.owner == c.uid { clip = Clip { seq: clip.seq + 1, ..Clip::default() }; }
                 crate::klog::log("Wayland: Programm getrennt");
             } else { k += 1; }
         }
         crate::sched::sleep_ms(if clients.is_empty() { 20 } else { 2 });
+    }
+}
+
+/// Zwischenablage: Wuensche von Programm n erledigen und ihm sagen, was gerade kopiert ist
+fn clipboard(clients: &mut Vec<Client>, n: usize, clip: &mut Clip) {
+    for q in core::mem::take(&mut clients[n].clip_req) {
+        match q {
+            ClipReq::Set(src) => {
+                // der bisherige Besitzer darf seine Kopie vergessen
+                let old = (clip.owner, clip.source);
+                if old != (clients[n].uid, src) && old.1 != 0 {
+                    if let Some(o) = clients.iter_mut().find(|o| o.uid == old.0) { if o.sources.contains_key(&old.1) { ev(o, old.1, 2, &[]); } }
+                }
+                let c = &clients[n];
+                *clip = Clip { seq: clip.seq + 1, owner: c.uid, source: src, mimes: c.sources.get(&src).cloned().unwrap_or_default() };
+            }
+            ClipReq::Gone(src) => if clip.owner == clients[n].uid && clip.source == src { *clip = Clip { seq: clip.seq + 1, ..Clip::default() }; },
+            ClipReq::Receive(seq, mime, fl) => {
+                // das Programm mit der Kopie schreibt direkt in die Pipe des anderen
+                let owner = clients.iter_mut().find(|o| seq == clip.seq && clip.source != 0 && o.uid == clip.owner && !o.dead);
+                match owner {
+                    Some(o) => { ev(o, clip.source, 1, &A::new().s(&mime).0); o.out_fds.push(fl); }
+                    None => linux::k_close_file(fl),
+                }
+            }
+        }
+    }
+    let c = &mut clients[n];
+    if c.kfocus.is_none() || c.clip_seen == clip.seq || c.devices.is_empty() { return; }
+    c.clip_seen = clip.seq;
+    for d in c.devices.clone() {
+        if clip.source == 0 { ev(c, d, 5, &A::new().u(0).0); continue; }
+        let id = c.next_id;
+        c.next_id += 1;
+        c.objs.insert(id, Obj::DataOffer(clip.seq));
+        ev(c, d, 0, &A::new().u(id).0);
+        for t in &clip.mimes { ev(c, id, 0, &A::new().s(t).0); }
+        ev(c, d, 5, &A::new().u(id).0);
     }
 }
 

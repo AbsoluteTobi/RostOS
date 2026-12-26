@@ -194,7 +194,7 @@ enum LaunchAct {
     Reboot,
 }
 
-const LAUNCHER: [LaunchEntry; 22] = [
+const LAUNCHER: [LaunchEntry; 23] = [
     LaunchEntry::Header("APPS"),
     LaunchEntry::Item(Icon::Terminal, "Terminal", LaunchAct::Open(AppKind::Terminal)),
     LaunchEntry::Item(Icon::Studio, "Wallpaper-Studio", LaunchAct::Open(AppKind::Studio)),
@@ -207,6 +207,7 @@ const LAUNCHER: [LaunchEntry; 22] = [
     LaunchEntry::Item(Icon::Settings, "Einstellungen", LaunchAct::Open(AppKind::Settings)),
     LaunchEntry::Item(Icon::About, "Über RostOS", LaunchAct::Open(AppKind::About)),
     LaunchEntry::Header("LINUX"),
+    LaunchEntry::Item(Icon::Globe, "Firefox", LaunchAct::Script("/bin/firefox")),
     LaunchEntry::Item(Icon::Terminal, "Linux-Terminal", LaunchAct::Linux("/bin/weston-terminal")),
     LaunchEntry::Item(Icon::Terminal, "X11-Terminal (xterm)", LaunchAct::Script("/bin/x11")),
     LaunchEntry::Item(Icon::Cube, "Wayland-Demo", LaunchAct::Linux("/bin/weston-flower")),
@@ -530,10 +531,16 @@ impl Desktop {
         (dx + 12 + i as i32 * (prefs::dock_icon() + DOCK_GAP) + extra, dy + 9)
     }
 
+    /// Zeilenhoehe im Startmenue: auf niedrigen Bildschirmen enger, damit alles hineinpasst
+    fn launcher_row(&self) -> i32 {
+        let (_, dy, _, _) = self.dock_layout();
+        ((dy - TOP - 14 - 120) / self.launcher_entries().len().max(1) as i32).clamp(17, 28)
+    }
+
     fn launcher_rect(&self) -> (i32, i32, i32, i32) {
         let (dx, dy, _, _) = self.dock_layout();
         // Hoehe aus der Zahl der Eintraege (Kopf + Suchfeld 108, je Eintrag 28, Rand unten 12)
-        let h = 108 + (self.launcher_entries().len().max(1)) as i32 * 28 + 12;
+        let h = 108 + (self.launcher_entries().len().max(1)) as i32 * self.launcher_row() + 12;
         (dx, (dy - h - 10).max(TOP + 4), 300, h)
     }
 
@@ -931,15 +938,16 @@ impl Desktop {
 
     fn launcher_hit(&self, mx: i32, my: i32) -> Option<LaunchAct> {
         let (lx, ly, lw, _) = self.launcher_rect();
+        let row = self.launcher_row();
         let mut y = ly + 108;
         for e in self.launcher_entries() {
             match e {
-                LaunchEntry::Header(_) => y += 28,
+                LaunchEntry::Header(_) => y += row,
                 LaunchEntry::Item(_, _, act) => {
-                    if hit(mx, my, lx + 8, y, lw - 16, 26) {
+                    if hit(mx, my, lx + 8, y, lw - 16, row - 2) {
                         return Some(*act);
                     }
-                    y += 28;
+                    y += row;
                 }
             }
         }
@@ -1291,27 +1299,29 @@ impl Desktop {
             if entries.is_empty() {
                 crate::font::draw(s, lx + 18, ly + 116, "Nichts gefunden", 14, false, TEXT_DIM);
             }
+            let row = self.launcher_row();
+            let isz = 24.min(row - 2);
             let mut y = ly + 108;
             for (k, e) in entries.iter().enumerate() {
                 let first_hit = !self.search.is_empty() && k == 0;
                 match e {
                     LaunchEntry::Header(t) => {
                         if t.is_empty() {
-                            s.rect_a(lx + 16, y + 13, lw - 32, 1, acc, 70);
+                            s.rect_a(lx + 16, y + row / 2, lw - 32, 1, acc, 70);
                         } else {
-                            crate::font::draw(s, lx + 18, y + 8, t, 11, true, TEXT_DIM);
+                            crate::font::draw(s, lx + 18, y + (row - 13) / 2, t, 11, true, TEXT_DIM);
                         }
-                        y += 28;
+                        y += row;
                     }
                     LaunchEntry::Item(ic, name, _) => {
-                        let hov = hit(mx, my, lx + 8, y, lw - 16, 26) || first_hit;
+                        let hov = hit(mx, my, lx + 8, y, lw - 16, row - 2) || first_hit;
                         if hov {
-                            s.round_rect_a(lx + 8, y, lw - 16, 26, 8, 0xFFFFFF, 26);
-                            s.round_rect(lx + 8, y + 6, 3, 14, 1, acc);
+                            s.round_rect_a(lx + 8, y, lw - 16, row - 2, 8, 0xFFFFFF, 26);
+                            s.round_rect(lx + 8, y + 4, 3, row - 10, 1, acc);
                         }
-                        ui::icon(s, *ic, lx + 17, y + 1, 24, acc, hov);
-                        s.ttext(lx + 54, y + 4, name, Font::Small, TEXT);
-                        y += 28;
+                        ui::icon(s, *ic, lx + 17 + (24 - isz) / 2, y + (row - 2 - isz) / 2, isz, acc, hov);
+                        s.ttext(lx + 54, y + (row - 20) / 2, name, Font::Small, TEXT);
+                        y += row;
                     }
                 }
             }

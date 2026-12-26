@@ -341,7 +341,8 @@ pub enum Op {
     FlushExit { files: Vec<(String, Arc<Vec<u8>>)>, nr: u64 },
     /// Datei sichern (falls angegeben), dann alle vorgemerkten Aenderungen dauerhaft machen
     Sync(Option<(String, Arc<Vec<u8>>)>),
-    Rename(String, String),
+    /// keep: vorhandenes Ziel nicht ersetzen (RENAME_NOREPLACE)
+    Rename { from: String, to: String, keep: bool },
     Link(String, String),
     Exec { path: String, argv: Vec<String>, envp: Vec<String> },
 }
@@ -1562,15 +1563,24 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
         82 | 264 | 316 => {
             let (pa, pb) = if nr == 82 { (a0, a1) } else { (a1, a3) };
             let (Some(x), Some(y)) = (cstr(cr3, pa, 4096), cstr(cr3, pb, 4096)) else { f.rax = err(EFAULT); return };
-            let c = cwd_of(id);
-            request(f, id, cr3, Op::Rename(resolve(&c, &x), resolve(&c, &y)));
+            let (da, db) = if nr == 82 { (-100, -100) } else { (a0 as i32 as i64, a2 as i32 as i64) };
+            let flags = if nr == 316 { a4 & 0xffff_ffff } else { 0 };
+            // nur RENAME_NOREPLACE; Tauschen (RENAME_EXCHANGE) gibt es nicht
+            if flags & !1 != 0 { f.rax = err(EINVAL); return; }
+            match (at_path(id, da, &x), at_path(id, db, &y)) {
+                (Ok(from), Ok(to)) => request(f, id, cr3, Op::Rename { from, to, keep: flags & 1 != 0 }),
+                (Err(e), _) | (_, Err(e)) => f.rax = err(e),
+            }
         }
         // link, linkat: RostFS kennt keine harten Links -> Kopie (reicht z. B. fuer Sperrdateien)
         86 | 265 => {
             let (pa, pb) = if nr == 86 { (a0, a1) } else { (a1, a3) };
             let (Some(x), Some(y)) = (cstr(cr3, pa, 4096), cstr(cr3, pb, 4096)) else { f.rax = err(EFAULT); return };
-            let c = cwd_of(id);
-            request(f, id, cr3, Op::Link(resolve(&c, &x), resolve(&c, &y)));
+            let (da, db) = if nr == 86 { (-100, -100) } else { (a0 as i32 as i64, a2 as i32 as i64) };
+            match (at_path(id, da, &x), at_path(id, db, &y)) {
+                (Ok(x), Ok(y)) => request(f, id, cr3, Op::Link(x, y)),
+                (Err(e), _) | (_, Err(e)) => f.rax = err(e),
+            }
         }
         // mkdir, mkdirat
         83 | 258 => {
@@ -2870,7 +2880,7 @@ pub fn service(pid: u32, cr3: u64, op: Op) -> u64 {
         Op::Open { path, flags, .. } => format!("open {} {:#x}", path, flags),
         Op::Stat { path, .. } | Op::Statx { path, .. } => format!("stat {}", path),
         Op::Exec { path, argv, .. } => format!("exec {} {:?}", path, argv),
-        Op::Rename(a, b) => format!("rename {} {}", a, b),
+        Op::Rename { from, to, .. } => format!("rename {} {}", from, to),
         Op::Mkdir(p) | Op::Unlink(p) => format!("mkdir/unlink {}", p),
         _ => return serve(pid, cr3, op),
     };
@@ -2884,7 +2894,7 @@ fn serve(pid: u32, cr3: u64, op: Op) -> u64 {
     // Linux-Programme tabu: ansehen (stat) ja, lesen/aendern/loeschen nein
     let blocked = match &op {
         Op::Open { path, .. } | Op::Mkdir(path) | Op::Unlink(path) | Op::Chdir(path) | Op::Flush { path, .. } | Op::Exec { path, .. } => system_path(path),
-        Op::Rename(a, b) | Op::Link(a, b) => system_path(a) || system_path(b),
+        Op::Rename { from: a, to: b, .. } | Op::Link(a, b) => system_path(a) || system_path(b),
         Op::Sync(Some((path, _))) => system_path(path),
         Op::Sync(None) => false,
         Op::FlushExit { .. } => false, // prueft jede Datei selbst
@@ -3029,15 +3039,31 @@ fn serve(pid: u32, cr3: u64, op: Op) -> u64 {
             if crate::fs::exists(&b) { err(17) } // EEXIST
             else { match crate::fs::read_shared(&a) { Ok(d) => match crate::fs::write_shared(&b, d) { Ok(()) => 0, Err(_) => err(28) }, Err(_) => err(ENOENT) } }
         }
-        Op::Rename(a, b) => {
+        Op::Rename { from: a, to: b, keep } => {
             pcache_forget(&a); pcache_forget(&b);
-            if a == b { return if crate::fs::exists(&a) { 0 } else { err(ENOENT) }; }
-            if crate::fs::rename(&a, &b).is_err() { return err(ENOENT); }
+            if !crate::fs::exists(&a) { return err(ENOENT); }
+            if keep && crate::fs::exists(&b) { return err(EEXIST); }
+            if a == b { return 0; }
+            let inside = format!("{}/", a);
+            if b.starts_with(&inside) { return err(EINVAL); }
+            let (da, db) = (crate::fs::is_dir(&a), crate::fs::exists(&b) && crate::fs::is_dir(&b));
+            if db && !da { return err(EISDIR); }
+            if da && !db && crate::fs::exists(&b) { return err(ENOTDIR); }
+            // erst der Inhalt, dann der neue Name: nach einem Absturz ist die alte oder die neue Datei ganz da
+            save_open(&a);
+            if crate::fs::rename_over(&a, &b).is_err() { return err(if db { 39 } else { ENOENT }); }
             let _g = proc::LOCK.lock();
             if let Some(i) = inode_of(&b) { inode_mut(&i).gone = true; }
             inodes().remove(&b);
-            if let Some(i) = inode_of(&a) { inode_mut(&i).name = b.clone(); inodes().insert(b, Arc::downgrade(&i)); }
-            inodes().remove(&a);
+            // offene Dateien ziehen mit um, auch die in einem umbenannten Ordner
+            let moved: Vec<String> = inodes().keys().filter(|k| **k == a || k.starts_with(&inside)).cloned().collect();
+            for k in moved {
+                let Some(w) = inodes().remove(&k) else { continue };
+                let Some(i) = w.upgrade() else { continue };
+                let n = format!("{}{}", b, &k[a.len()..]);
+                inode_mut(&i).name = n.clone();
+                inodes().insert(n, w);
+            }
             0
         }
         Op::Exec { path, argv, envp } => exec(pid, cr3, path, argv, envp),

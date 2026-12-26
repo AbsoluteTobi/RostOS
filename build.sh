@@ -65,11 +65,14 @@ gcc -O2 -s -w -o build/linux/fdtest linux-apps/fdtest.c
 gcc -O2 -s -w -o build/linux/ofentest linux-apps/ofentest.c
 L=/lib/x86_64-linux-gnu
 # Linux-Werkzeuge aus dem Build-System (Ubuntu): Bash + GNU Coreutils (GPL) und ihre Bibliotheken
-TOOLS="bash ls cat mkdir rm cp mv uname date wc head tail grep env touch seq sleep whoami id basename dirname tr cut uniq du df stat find sort tee printf expr sha256sum md5sum base64 nproc factor xargs yes true false rev echo pwd chmod ln nl od fold paste realpath readlink sha1sum sha512sum shuf tac truncate cksum sed awk gzip tar curl wget weston-simple-shm weston-terminal weston-image weston-flower weston-smoke weston-clickdot weston-editor nc Xwayland xeyes xclock xterm xkbcomp twm"
+TOOLS="bash ls cat mkdir rm cp mv uname date wc head tail grep env touch seq sleep whoami id basename dirname tr cut uniq du df stat find sort tee printf expr sha256sum md5sum base64 nproc factor xargs yes true false rev echo pwd chmod ln nl od fold paste realpath readlink sha1sum sha512sum shuf tac truncate cksum sed gzip tar curl wget weston-simple-shm weston-terminal weston-image weston-flower weston-smoke weston-clickdot weston-editor nc Xwayland xeyes xclock xterm xkbcomp twm zstd unzip bzip2 sync"
 ARGS=""
+# awk: mawk statt gawk, weil gawk eine feste Adresse verlangt (kein PIE), die RostOS nicht vergeben kann
 for t in $TOOLS; do [ -f /usr/bin/$t ] && ARGS="$ARGS /usr/bin/$t=/bin/$t"; done
 # Bibliotheken automatisch aus den Abhaengigkeiten der Werkzeuge ermitteln
 LIBS=$(for t in $TOOLS; do [ -f /usr/bin/$t ] && ldd /usr/bin/$t 2>/dev/null | awk '/=>/ {print $1}'; done | sort -u)
+# glibc vollstaendig: fremde Programme verlangen auch die alten Einzelteile
+LIBS=$(printf '%s\n' $LIBS libpthread.so.0 libdl.so.2 librt.so.1 libutil.so.1 libm.so.6 libresolv.so.2 libnss_dns.so.2 libnss_files.so.2 libanl.so.1 | sort -u)
 for l in $LIBS; do
   [ -f $L/$l ] && ARGS="$ARGS $(readlink -f $L/$l)=$L/$l"
 done
@@ -77,6 +80,8 @@ done
 XKB=$(find /usr/share/X11/xkb -type f ! -path '*/compiled/*' | while read f; do printf ' %s=%s' "$f" "$f"; done)
 # Locale-Daten: Xlib (C, en_US.UTF-8) und glibc (C.utf8) - sonst keine Fenstertitel/Eingabemethoden
 XKB="$XKB $(for f in /usr/share/X11/locale/locale.alias /usr/share/X11/locale/locale.dir /usr/share/X11/locale/compose.dir $(find /usr/share/X11/locale/C /usr/share/X11/locale/en_US.UTF-8 /usr/lib/locale/C.utf8 -type f); do printf ' %s=%s' "$f" "$f"; done)"
+# Liberation (OFL): gleiche Masse wie Arial/Times/Courier - ohne sie sehen Webseiten verschoben aus
+SCHRIFT=$(for f in /usr/share/fonts/truetype/liberation/Liberation{Sans,Serif,Mono}-*.ttf /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf; do printf ' %s=/usr/share/fonts/%s' "$f" "$(basename $f)"; done)
 python3 tools/mkpaket.py build/paket.bin \
   build/linux/linux-hallo=/bin/linux-hallo \
   build/linux/threads=/bin/threads \
@@ -94,8 +99,13 @@ python3 tools/mkpaket.py build/paket.bin \
   linux-apps/willkommen.sh=/bin/willkommen \
   linux-apps/x11.sh=/bin/x11 \
   linux-apps/teiltest.sh=/bin/teiltest \
+  linux-apps/firefox.sh=/bin/firefox \
+  linux-apps/firefox-installieren.sh=/bin/firefox-installieren \
+  linux-apps/data/firefox.liste=/usr/share/rostos/firefox.liste \
+  linux-apps/data/firefox-user.js=/usr/share/rostos/firefox-user.js \
   linux-apps/data/twmrc=/etc/X11/twm/system.twmrc \
   /usr/bin/dash=/bin/sh \
+  /usr/bin/mawk=/bin/awk \
   $L/ld-linux-x86-64.so.2=/lib64/ld-linux-x86-64.so.2 \
   $(readlink -f /etc/ssl/certs/ca-certificates.crt)=/etc/ssl/certs/ca-certificates.crt \
   linux-apps/data/fonts.conf=/etc/fonts/fonts.conf \
@@ -109,7 +119,7 @@ python3 tools/mkpaket.py build/paket.bin \
   /usr/share/weston/terminal.png=/usr/share/weston/terminal.png \
   /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf=/usr/share/fonts/DejaVuSansMono.ttf \
   /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf=/usr/share/fonts/DejaVuSans.ttf \
-  $ARGS $XKB
+  $ARGS $XKB $SCHRIFT
 
 echo "[3/6] Rust-Kernel kompilieren (enthaelt beide Loader fuer den Installer) ..."
 (
