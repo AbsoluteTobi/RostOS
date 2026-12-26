@@ -1,4 +1,25 @@
-# RostOS 0.9 – Betriebssystem in Rust (Update-Button, USB-Speicher, Signale, Mausrad)
+# RostOS – eigenes Betriebssystem in Rust
+
+## Worum es geht
+
+RostOS ist ein **eigenes Betriebssystem mit eigenem Kernel, komplett in Rust** – kein
+Linux-Kernel darunter, kein Overlay, kein DOS. Ziel ist ein **schlanker, schneller
+Windows-Ersatz** zum **3D-Modellieren (Maya, Blender), für die Spieleentwicklung (Unreal)
+und zum Spielen** – mit weniger RAM-, CPU- und GPU-Verbrauch als Windows und ohne Ballast.
+
+- **Futuristischer Desktop** (Milchglas + Futurismus), Widgets, eigene animierte Wallpaper
+- **Alltag**: Surfen, Downloads, mehrere Monitore (4K, bis 180 Hz), Netzwerk, Sound
+- **RostNodes**: knotenbasierte Programmiersprache im Stil von Unreal Blueprints
+- **Große Programme** über eine **Linux-Kompatibilitätsschicht** auf dem eigenen Kernel:
+  Linux-Programme laufen unverändert (heute schon bash, curl, Wayland- und X11-Programme).
+  Weg dorthin: NVIDIA-Treiber über eine Übersetzungsschicht → Vulkan/OpenGL → Maya/Blender
+  nativ, Windows-Spiele über Proton.
+
+**Stand:** in Entwicklung, Version 0.9.x. Viel läuft in der VM; auf echter Hardware fehlen
+noch Treiber (WLAN, NVIDIA/Multi-Monitor), richtiges Surfen und zuverlässige Downloads.
+Hinweise für KI-Agenten und Mitarbeit: siehe [`CLAUDE.md`](CLAUDE.md).
+
+## Aufbau im Detail
 
 Ein eigenes Betriebssystem ohne Linux und ohne DOS:
 - **UEFI-Loader** (`uefi/`, Rust -> `BOOTX64.EFI`, ~9 KB): Grafikmodus per GOP (bevorzugt
