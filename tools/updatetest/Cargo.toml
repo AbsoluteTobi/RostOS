@@ -1,0 +1,15 @@
+[package]
+name = "rostos-updatetest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ed25519-dalek = { version = "2", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+
+[profile.release]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+
+[workspace]

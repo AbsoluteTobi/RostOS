@@ -1,6 +1,7 @@
 // Chaostest: schickt dem Kernel zufaellige Systemaufrufe und kaputte Fensternachrichten.
 //   chaostest [Startwert] [Runden]    oder    chaostest bombe
 // Abstuerzen darf nur dieses Programm, nie RostOS. Laeuft im Kaefig (nur /tmp/chaos ist beschreibbar).
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -16,10 +17,11 @@
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <pthread.h>
 #include <unistd.h>
-static uint64_t x;
+static __thread uint64_t x;
 static uint64_t r(uint64_t n) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; return n ? (x >> 13) % n : x; }
-static char *mem;
+static char *mem, *gem; // gem: wird von anderen Threads staendig ein- und ausgehaengt
 static uint64_t wert(void) {
     static const uint64_t bes[] = { 0, 1, 2, 3, 7, 8, 4095, 4096, 4097, 0x7fffffff, 0x80000000ull, 0xffffffffull, 0x7fffffffffffffffull, 0x8000000000000000ull,
         0xffffffff80000000ull, 0xffff800000000000ull, 0x100000, 0x200000, 0x10000000000ull, 0x7ffffffff000ull, 0x800000000000ull, ~0ull, ~0ull - 7, ~0ull - 4095 };
@@ -27,7 +29,7 @@ static uint64_t wert(void) {
         case 0: return bes[r(sizeof bes / 8)];
         case 1: return r(40);
         case 2: return r(0x10000);
-        case 3: return r(0);
+        case 3: return gem ? (uint64_t)gem + r(65536) : r(0);
         case 4: return (uint64_t)mem + r(65536);
         case 5: return (uint64_t)mem + 65536 - r(32);      // Rand: dahinter ist nichts
         case 6: return (uint64_t)mem + (r(16) << 12);
@@ -58,6 +60,35 @@ static void aufrufe(int runden) {
         syscall(nr, wert(), wert(), wert(), wert(), wert(), wert());
         for (int f = 3 + r(60); f > 40; f--) close(f);
     }
+}
+static volatile int schluss;
+static void *umbau(void *a) {
+    x = (uint64_t)a;
+    while (!schluss) {
+        char *p = gem + (r(16) << 12); long l = (1 + r(8)) << 12; if (p + l > gem + 65536) l = 4096;
+        switch (r(6)) {
+            case 0: munmap(p, l); break;
+            case 1: mmap(p, l, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); break;
+            case 2: madvise(p, l, MADV_DONTNEED); break;
+            case 3: mprotect(p, l, r(8)); break;
+            case 4: { int f = memfd_create("g", 0); ftruncate(f, 65536); mmap(p, l, 3, MAP_SHARED | MAP_FIXED, f, 0); close(f); break; }
+            case 5: { char *q = mremap(p, l, l * 2, MREMAP_MAYMOVE); if (q != MAP_FAILED) munmap(q, l * 2); mmap(p, l, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); break; }
+        }
+    }
+    return 0;
+}
+static void aufrufe(int);
+static void *mit(void *a) { x = (uint64_t)a; aufrufe(500); return 0; }
+static void *kurz(void *a) { return a; }
+// Wettrennen: vier Threads rufen den Kernel, zwei bauen dabei den Speicher um, einer startet Threads
+static void faeden(void) {
+    gem = mmap(0, 65536, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    pthread_t t[6];
+    for (int i = 0; i < 6; i++) pthread_create(&t[i], 0, i < 4 ? mit : umbau, (void *)(r(0) | 1));
+    for (int i = 0; i < 100; i++) { pthread_t k; if (!pthread_create(&k, 0, kurz, 0)) pthread_join(k, 0); }
+    for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
+    schluss = 1;
+    if (r(2)) for (int i = 4; i < 6; i++) pthread_join(t[i], 0); // sonst: Ende, waehrend sie noch laufen
 }
 static void fenster(int runden) {
     for (int i = 0; i < runden; i++) {
@@ -131,7 +162,7 @@ int main(int n, char **a) {
             fuellen(); signal(SIGALRM, SIG_IGN);
             // eigener Handler, damit wartende Aufrufe mit EINTR enden
             struct sigaction sa = { 0 }; sa.sa_handler = (void (*)(int))fuellen; sigaction(SIGALRM, &sa, 0);
-            if (i % 3 == 2) fenster(12); else aufrufe(1500);
+            if (i % 4 == 2) fenster(12); else if (i % 4 == 3) faeden(); else aufrufe(1500);
             _exit(0);
         }
         int st = 0, w = 0;

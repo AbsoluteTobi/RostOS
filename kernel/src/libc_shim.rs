@@ -65,14 +65,56 @@ fn jitter() -> u64 {
     acc
 }
 
-/// Puffer mit Zufallszahlen fuellen
+/// ChaCha20-Block (RFC 8439)
+fn chacha_block(key: &[u32; 8], ctr: u32, nonce: &[u32; 3]) -> [u8; 64] {
+    let mut s = [0u32; 16];
+    s[..4].copy_from_slice(&[0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]);
+    s[4..12].copy_from_slice(key);
+    s[12] = ctr;
+    s[13..].copy_from_slice(nonce);
+    let start = s;
+    fn q(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        s[a] = s[a].wrapping_add(s[b]); s[d] = (s[d] ^ s[a]).rotate_left(16);
+        s[c] = s[c].wrapping_add(s[d]); s[b] = (s[b] ^ s[c]).rotate_left(12);
+        s[a] = s[a].wrapping_add(s[b]); s[d] = (s[d] ^ s[a]).rotate_left(8);
+        s[c] = s[c].wrapping_add(s[d]); s[b] = (s[b] ^ s[c]).rotate_left(7);
+    }
+    for _ in 0..10 {
+        q(&mut s, 0, 4, 8, 12); q(&mut s, 1, 5, 9, 13); q(&mut s, 2, 6, 10, 14); q(&mut s, 3, 7, 11, 15);
+        q(&mut s, 0, 5, 10, 15); q(&mut s, 1, 6, 11, 12); q(&mut s, 2, 7, 8, 13); q(&mut s, 3, 4, 9, 14);
+    }
+    let mut o = [0u8; 64];
+    for k in 0..16 { o[k * 4..k * 4 + 4].copy_from_slice(&s[k].wrapping_add(start[k]).to_le_bytes()); }
+    o
+}
+
+static POOL_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::new();
+/// Geheimer Zustand: jeder Aufruf mischt frischen Hardware-Zufall dazu und ersetzt ihn danach.
+/// Fruehere Ausgaben lassen sich so auch mit dem jetzigen Zustand nicht zurueckrechnen.
+static mut POOL: [u32; 8] = [0; 8];
+
+/// Puffer mit Zufallszahlen fuellen. Die Hardware liefert den Startwert (256 Bit je Aufruf), den
+/// Rest ChaCha20: schnell genug, um auch grosse Puffer bei gesperrten Interrupts zu fuellen.
 pub fn fill_random(buf: &mut [u8]) {
     let seed = has_rdseed();
     let rand = has_rdrand();
-    for chunk in buf.chunks_mut(8) {
-        let mut v = if seed { rdseed() } else { None }.or_else(|| if rand { rdrand() } else { None }).unwrap_or(0);
-        v ^= jitter();
-        chunk.copy_from_slice(&v.to_le_bytes()[..chunk.len()]);
+    let mut fresh = [0u32; 8];
+    for w in fresh.chunks_mut(2) {
+        let v = if seed { rdseed() } else { None }.or_else(|| if rand { rdrand() } else { None }).unwrap_or(0) ^ jitter();
+        w.copy_from_slice(&[v as u32, (v >> 32) as u32]);
+    }
+    let mut key = [0u32; 8];
+    {
+        let _g = POOL_LOCK.lock();
+        let pool = unsafe { &mut *core::ptr::addr_of_mut!(POOL) };
+        for (p, f) in pool.iter_mut().zip(fresh) { *p ^= f; }
+        let b = chacha_block(pool, 0, &[0x5254_534f, 0, 0]);
+        let w = |k: usize| u32::from_le_bytes([b[k * 4], b[k * 4 + 1], b[k * 4 + 2], b[k * 4 + 3]]);
+        for k in 0..8 { pool[k] = w(k); key[k] = w(k + 8); }
+    }
+    for (n, chunk) in buf.chunks_mut(64).enumerate() {
+        let b = chacha_block(&key, n as u32, &[(n as u64 >> 32) as u32, 0, 0]);
+        chunk.copy_from_slice(&b[..chunk.len()]);
     }
 }
 

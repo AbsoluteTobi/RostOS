@@ -4552,17 +4552,23 @@ fn shm_rw(i: usize, pos: usize, data: Option<&[u8]>, out: Option<&mut [u8]>) -> 
             if shm_resize(i, end as u64) != 0 { return Err(ENOMEM); }
         }
         let m = shms()[i].as_mut().unwrap();
-        for (k, &b) in d.iter().enumerate() {
-            let o = pos + k;
-            unsafe { *((m.pages[o / PAGE as usize] + (o as u64 % PAGE)) as *mut u8) = b; }
+        let mut k = 0;
+        while k < d.len() {
+            let (pg, off) = ((pos + k) / PAGE as usize, (pos + k) % PAGE as usize);
+            let n = (PAGE as usize - off).min(d.len() - k);
+            unsafe { core::ptr::copy_nonoverlapping(d[k..k + n].as_ptr(), (m.pages[pg] + off as u64) as *mut u8, n); }
+            k += n;
         }
         return Ok(d.len());
     }
     let out = out.unwrap();
     let n = out.len().min(m.size.saturating_sub(pos));
-    for k in 0..n {
-        let o = pos + k;
-        out[k] = unsafe { *((m.pages[o / PAGE as usize] + (o as u64 % PAGE)) as *const u8) };
+    let mut k = 0;
+    while k < n {
+        let (pg, off) = ((pos + k) / PAGE as usize, (pos + k) % PAGE as usize);
+        let c = (PAGE as usize - off).min(n - k);
+        unsafe { core::ptr::copy_nonoverlapping((m.pages[pg] + off as u64) as *const u8, out[k..k + c].as_mut_ptr(), c); }
+        k += c;
     }
     Ok(n)
 }
