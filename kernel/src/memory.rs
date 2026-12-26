@@ -565,6 +565,37 @@ pub fn lazy_take(pml4: u64) -> Vec<u64> {
     lazy_map().remove(&pml4).map(|s| s.into_iter().collect()).unwrap_or_default()
 }
 
+/// Seitentabelle fehlt ganz: weiter zur naechsten (spart bei riesigen Bereichen viel Zeit)
+fn next_table(va: u64) -> u64 { (va | (2 * MIB - 1)) + 1 }
+
+/// madvise(DONTNEED): Inhalt wegwerfen, Bereich bleibt reserviert und liest sich wieder als Null
+pub fn discard_user(pml4: u64, va: u64, len: u64) {
+    let now = crate::idt::ticks();
+    let mut page = va & !(PAGE - 1);
+    let end = va.saturating_add(len);
+    let mut any = false;
+    let _g = LAZY_LOCK.lock();
+    let quar = unsafe { &mut *addr_of_mut!(QUARANTINE) };
+    while page < end {
+        let Some(e) = user_pte_any(pml4, page) else { page = next_table(page); continue };
+        unsafe {
+            let v = *e;
+            if v & PRESENT != 0 && v & SHARED_BIT == 0 {
+                let phys = v & ADDR_MASK;
+                if lazy_map().get_mut(&pml4).map_or(false, |s| s.remove(&phys)) {
+                    *e = LAZY_BIT | (v & NX_BIT);
+                    core::arch::asm!("invlpg [{}]", in(reg) page, options(nostack));
+                    quar.push((phys, now + 30));
+                    any = true;
+                } else { crate::mem::memset(phys as *mut u8, 0, PAGE as usize); }
+            }
+        }
+        page += PAGE;
+    }
+    if any { TLB_GEN.fetch_add(1, Ordering::Release); }
+    quar.retain(|&(p, t)| if t <= now { free_pages(p, 0); false } else { true });
+}
+
 /// munmap: Bereich austragen. Bei Bedarf angelegte Seiten werden (nach kurzer Wartezeit)
 /// freigegeben; geteilte Seiten nur ausgetragen; fruehere feste Seiten bleiben bis zum Ende belegt.
 pub fn unmap_user(pml4: u64, va: u64, len: u64) {
@@ -575,7 +606,8 @@ pub fn unmap_user(pml4: u64, va: u64, len: u64) {
     let _g = LAZY_LOCK.lock();
     let quar = unsafe { &mut *addr_of_mut!(QUARANTINE) };
     while page < end {
-        if let Some(e) = user_pte_any(pml4, page) {
+        let Some(e) = user_pte_any(pml4, page) else { page = next_table(page); continue };
+        {
             unsafe {
                 let v = *e;
                 if v & PRESENT != 0 {
@@ -662,6 +694,7 @@ pub fn set_user_nx(pml4: u64, va: u64, len: u64, nx: bool) {
     let mut page = va & !(PAGE - 1);
     let end = va.saturating_add(len);
     while page < end {
+        if user_pte_any(pml4, page).is_none() { page = next_table(page); continue; }
         if let Some(e) = user_pte_any(pml4, page).filter(|&e| unsafe { *e & (PRESENT | LAZY_BIT) != 0 }) {
             unsafe {
                 let old = *e;

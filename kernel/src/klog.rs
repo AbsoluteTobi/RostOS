@@ -22,6 +22,7 @@ static LOCK: crate::sync::SpinLock = crate::sync::SpinLock::new();
 pub fn log(s: &str) {
     let t = crate::idt::ticks();
     let line = format!("[{:4}:{:02}.{:03}] {}", t / 60_000, t / 1000 % 60, t % 1000, s);
+    if crate::linux::NTRACE { crate::linux::dbg(&line); crate::linux::dbg("\n"); }
     crate::arch::without_interrupts(|| {
         let _g = LOCK.lock();
         let v = unsafe { &mut *core::ptr::addr_of_mut!(LINES) };

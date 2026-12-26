@@ -623,9 +623,33 @@ impl Desktop {
                 }
             } else if let Some(i) = self.top_window() {
                 let w = &mut self.wins[i];
-                w.app.event(ev, &mut self.sys);
+                if !w.app.raw_input() { w.app.event(ev, &mut self.sys); }
             }
         }
+        }
+        // Tastatur-Fokus melden; Linux-Programme bekommen die Tasten unuebersetzt
+        let top = if self.launcher || self.focus_widget.is_some() { None } else { self.top_window() };
+        for i in 0..self.wins.len() { self.wins[i].app.set_focused(Some(i) == top); }
+        if let Some(i) = top {
+            if self.wins[i].app.raw_input() {
+                let combo = keys.combo().map(|c| c.0);
+                for &(code, down) in keys.raw() {
+                    if down && combo == Some(code) { continue; } // Strg+Alt+... gehoert dem Desktop
+                    self.wins[i].app.event(Ev::Raw(code as u32, down), &mut self.sys);
+                }
+            }
+        }
+        // rechte und mittlere Maustaste
+        for n in 1..=2u8 {
+            let Some(down) = self.mouse.changed(n) else { continue };
+            let desk = self.desk;
+            let at = if down { if self.launcher || self.gallery { None } else { self.wins.iter().rposition(|w| { let (x, y, ww, hh) = w.rect(); !w.minimized && w.desk == desk && hit(mx, my, x, y, ww, hh) }) } } else { self.top_window() };
+            let Some(i) = at else { continue };
+            let (x, y, _, _) = self.wins[i].rect();
+            if !self.wins[i].app.raw_input() || (down && my < y + TITLE) { continue; }
+            let w = self.wins.remove(i);
+            self.wins.push(w);
+            if let Some(w) = self.wins.last_mut() { w.app.event(Ev::Button(n, down, mx - x, my - y - TITLE), &mut self.sys); }
         }
 
         // Maus gedrueckt

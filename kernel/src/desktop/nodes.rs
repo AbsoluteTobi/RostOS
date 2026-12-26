@@ -784,6 +784,7 @@ impl App for NodeEditor {
             return;
         }
         match ev {
+            Ev::Button(..) | Ev::Raw(..) => {}
             Ev::Scroll(d, _, _) => {
                 if matches!(self.overlay, Overlay::Palette(..)) { self.pal_scroll = (self.pal_scroll + d * 48).max(0); }
                 else { self.oy -= d * 48; }

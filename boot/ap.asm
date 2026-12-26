@@ -39,8 +39,10 @@ start:
     or eax, (1 << 8)                          ; Long Mode
     wrmsr
     mov eax, cr0
-    and eax, ~(1 << 2)
-    or eax, (1 << 31) | (1 << 1) | 1          ; Paging, MP, Protected Mode
+    ; Nach INIT ist der Cache aus (CD, NW): einschalten, sonst laeuft der Kern vielfach langsamer.
+    ; WP und NE wie auf dem Hauptkern.
+    and eax, ~((1 << 2) | (1 << 29) | (1 << 30))
+    or eax, (1 << 31) | (1 << 16) | (1 << 5) | (1 << 1) | 1   ; Paging, WP, NE, MP, Protected Mode
     mov cr0, eax
     o32 jmp far [farjmp]
 

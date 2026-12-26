@@ -95,6 +95,8 @@ pub struct Net {
 }
 
 static LOCK: AtomicBool = AtomicBool::new(false);
+/// zaehlt nach jedem verarbeiteten TCP-/UDP-Paket hoch (EPOLLET: gibt es Neues?)
+pub static RX_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static mut NET: Option<Net> = None;
 
 fn with<R>(f: impl FnOnce(&mut Net) -> R) -> Option<R> {
@@ -362,6 +364,7 @@ impl Net {
                         if ul >= 8 && !matches!(dp, 5353 | 1900 | 137 | 138 | 5355 | 3702 | 17500) {
                             if self.udp_in.len() >= 32 { self.udp_in.remove(0); }
                             self.udp_in.push((dp, src, sp, data[8..ul].to_vec()));
+                            RX_SEQ.fetch_add(1, Ordering::Release);
                         }
                     }
                     6 if data.len() >= 20 => self.tcp_in(src, data),
@@ -373,6 +376,11 @@ impl Net {
     }
 
     fn tcp_in(&mut self, src: Ip, s: &[u8]) {
+        self.tcp_seg(src, s);
+        RX_SEQ.fetch_add(1, Ordering::Release);
+    }
+
+    fn tcp_seg(&mut self, src: Ip, s: &[u8]) {
         let sp = u16::from_be_bytes([s[0], s[1]]);
         let dp = u16::from_be_bytes([s[2], s[3]]);
         let seq = u32::from_be_bytes([s[4], s[5], s[6], s[7]]);

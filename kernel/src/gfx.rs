@@ -320,6 +320,26 @@ impl Screen {
         }
     }
 
+    /// wie blit_alpha, aber Farben sind schon mit Alpha multipliziert (Wayland)
+    pub fn blit_premul(&mut self, x: i32, y: i32, w: i32, h: i32, src: &[u32]) {
+        let Some((x0, y0, x1, y1)) = self.clip(x, y, w, h) else { return };
+        if src.len() < (w * h) as usize { return; }
+        let sw = self.w;
+        let (bx, by) = (x + self.ox, y + self.oy);
+        let buf = self.buf();
+        for yy in y0..y1 {
+            let srow = ((yy - by) * w) as usize;
+            let drow = (yy * sw) as usize;
+            for xx in x0..x1 {
+                let s = src[srow + (xx - bx) as usize];
+                let a = s >> 24;
+                if a == 0 { continue; }
+                let p = &mut buf[drow + xx as usize];
+                *p = if a >= 255 { s & 0xFFFFFF } else { (s & 0xFFFFFF).wrapping_add(blend(*p, 0, a + (a >> 7))) };
+            }
+        }
+    }
+
     pub fn frame_rect(&mut self, x: i32, y: i32, w: i32, h: i32, t: i32, c: u32) {
         self.rect(x, y, w, t, c);
         self.rect(x, y + h - t, w, t, c);

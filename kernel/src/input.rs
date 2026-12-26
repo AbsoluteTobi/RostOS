@@ -75,6 +75,17 @@ fn altgr_char(sc: u8) -> Option<char> {
     })
 }
 
+/// Scancode (Satz 1) -> Linux-Tastencode. Ohne E0 sind beide gleich.
+fn evdev(code: u8, e0: bool) -> Option<u8> {
+    if !e0 { return if (1..=88).contains(&code) { Some(code) } else { None }; }
+    Some(match code {
+        0x1C => 96, 0x1D => 97, 0x35 => 98, 0x37 => 99, 0x38 => 100,
+        0x47 => 102, 0x48 => 103, 0x49 => 104, 0x4B => 105, 0x4D => 106, 0x4F => 107,
+        0x50 => 108, 0x51 => 109, 0x52 => 110, 0x53 => 111, 0x5B => 125, 0x5C => 126, 0x5D => 127,
+        _ => return None,
+    })
+}
+
 pub struct Keyboard {
     down: [bool; 128],
     pressed: [bool; 128],
@@ -82,24 +93,32 @@ pub struct Keyboard {
     altgr: bool,
     typed: [char; 64],
     ntyped: usize,
+    /// Tasten dieses Frames als Linux-Code (evdev): (Code, gedrueckt)
+    raw: [(u8, bool); 64],
+    nraw: usize,
+    /// noch zu ueberspringende Codes (Pause-Taste: E1 1D 45)
+    skip: u8,
     combo: Option<(u8, bool)>, // Taste, die mit Strg+Alt gedrueckt wurde (+ Umschalt?)
 }
 
 impl Keyboard {
     pub fn new() -> Self {
-        Keyboard { down: [false; 128], pressed: [false; 128], e0: false, altgr: false, typed: ['\0'; 64], ntyped: 0, combo: None }
+        Keyboard { down: [false; 128], pressed: [false; 128], e0: false, altgr: false, typed: ['\0'; 64], ntyped: 0, raw: [(0, false); 64], nraw: 0, skip: 0, combo: None }
     }
 
     /// Verarbeitet alle Scancodes aus dem Interrupt-Puffer
     pub fn poll(&mut self) {
         while let Some(sc) = pop() {
-            if sc == 0xE0 || sc == 0xE1 {
+            if sc == 0xE1 { self.skip = 2; continue; }
+            if self.skip > 0 { self.skip -= 1; continue; }
+            if sc == 0xE0 {
                 self.e0 = true;
                 continue;
             }
             let e0 = core::mem::replace(&mut self.e0, false);
             let make = sc & 0x80 == 0;
             let code = sc & 0x7F;
+            if let Some(c) = evdev(code, e0) { if self.nraw < self.raw.len() { self.raw[self.nraw] = (c, make); self.nraw += 1; } }
             if e0 && code == ALT {
                 self.altgr = make;
                 continue;
@@ -170,6 +189,12 @@ impl Keyboard {
         self.pressed = [false; 128];
         self.combo = None;
         self.ntyped = 0;
+        self.nraw = 0;
+    }
+
+    /// Gedrueckte und losgelassene Tasten dieses Frames (Linux-Codes)
+    pub fn raw(&self) -> &[(u8, bool)] {
+        &self.raw[..self.nraw]
     }
 
     /// Taste wird gerade gehalten

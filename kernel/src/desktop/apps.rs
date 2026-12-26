@@ -87,6 +87,10 @@ pub enum Ev {
     Key(u8),
     /// Mausrad: Schritte (positiv = nach unten), Position relativ zum Inhalt
     Scroll(i32, i32, i32),
+    /// rechte (1) oder mittlere (2) Maustaste: gedrueckt?, Position (nur fuer raw_input)
+    Button(u8, bool, i32, i32),
+    /// Taste mit Linux-Code: gedrueckt? (nur fuer raw_input, dann ohne Char/Key)
+    Raw(u32, bool),
 }
 
 pub trait App {
@@ -101,6 +105,10 @@ pub trait App {
     fn finished(&self) -> bool { false }
     /// Kann das Fenster die Groesse aendern (maximieren)?
     fn resizable(&self) -> bool { false }
+    /// Moechte Tasten und Maustasten roh (Linux-Programme uebersetzen selbst)
+    fn raw_input(&self) -> bool { false }
+    /// Fenster bekommt oder verliert die Tastatur (wird in jedem Bild gemeldet)
+    fn set_focused(&mut self, _on: bool) {}
     /// Neue Inhaltsgroesse (nur wenn resizable)
     fn resize(&mut self, _w: i32, _h: i32) {}
     /// Wunsch an den Fenstermanager (z. B. aus einer programmeigenen Titelleiste)

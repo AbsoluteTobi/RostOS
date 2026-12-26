@@ -55,6 +55,9 @@ pub(crate) struct Proc {
     /// laufender Linux-Systemaufruf (fuer SA_RESTART) und: wartet er auf den Dateidienst?
     pub(crate) sys_nr: u64,
     pub(crate) in_service: bool,
+    /// vfork: benutzt den Speicher dieses Prozesses / dieser Task wartet darauf
+    pub(crate) vfork_of: u32,
+    pub(crate) vfork_task: u32,
 }
 
 pub(crate) static LOCK: SpinLock = SpinLock::new();
@@ -165,7 +168,7 @@ pub fn start(name: &str, elf: &[u8], watched: bool) -> Result<u32, &'static str>
     if id == 0 { drop(_g); memory::free_frames(&frames); return Err("Task konnte nicht starten"); }
     procs().push(Proc {
         id, name: String::from(name), cr3, frames, brk: top, out: String::new(),
-        done: None, delivered: false, released: false, watched, linux: None, thread_of: 0, clear_tid: 0, sys_nr: 0, in_service: false,
+        done: None, delivered: false, released: false, watched, linux: None, thread_of: 0, clear_tid: 0, sys_nr: 0, in_service: false, vfork_of: 0, vfork_task: 0,
     });
     Ok(id)
 }
@@ -178,7 +181,7 @@ pub(crate) fn register_linux(name: &str, cr3: u64, frames: Vec<u64>, entry: u64,
     if id == 0 { drop(_g); memory::free_frames(&frames); return Err("Task konnte nicht starten"); }
     procs().push(Proc {
         id, name: String::from(name), cr3, frames, brk: 0, out: String::new(),
-        done: None, delivered: false, released: false, watched, linux: Some(alloc::boxed::Box::new(st)), thread_of: 0, clear_tid: 0, sys_nr: 0, in_service: false,
+        done: None, delivered: false, released: false, watched, linux: Some(alloc::boxed::Box::new(st)), thread_of: 0, clear_tid: 0, sys_nr: 0, in_service: false, vfork_of: 0, vfork_task: 0,
     });
     Ok(id)
 }
@@ -190,17 +193,51 @@ pub(crate) fn register_linux_child(name: &str, cr3: u64, frames: Vec<u64>, frame
     if id == 0 { memory::free_frames(&frames); return None; }
     procs().push(Proc {
         id, name: String::from(name), cr3, frames, brk: 0, out: String::new(),
-        done: None, delivered: false, released: false, watched: false, linux: Some(alloc::boxed::Box::new(st)), thread_of: 0, clear_tid: 0, sys_nr: 0, in_service: false,
+        done: None, delivered: false, released: false, watched: false, linux: Some(alloc::boxed::Box::new(st)), thread_of: 0, clear_tid: 0, sys_nr: 0, in_service: false, vfork_of: 0, vfork_task: 0,
     });
     Some(id)
 }
 
 // ------------------------------------------------------------------ Lebenszyklus
 
+/// vfork-Kind endete, ohne ein Programm zu starten: der Speicher gehoert den Eltern
+fn release_vfork(id: u32, parent: u32) {
+    let (frames, wakes) = {
+        let _g = LOCK.lock();
+        let Some(p) = find(id) else { return };
+        if p.done.is_none() { p.done = Some(String::from("beendet")); }
+        p.released = true;
+        p.cr3 = 0;
+        let own = core::mem::take(&mut p.frames);
+        let wakes = crate::linux::on_exit_locked(id);
+        procs().retain(|q| q.id != id);
+        let last = threads_of(parent).is_empty();
+        let mut free = Vec::new();
+        match find(parent) {
+            Some(l) => {
+                l.frames.extend(own);
+                // Eltern inzwischen beendet und das hier der letzte Nutzer?
+                if last && l.released && l.cr3 == u64::MAX {
+                    l.cr3 = 0;
+                    free = core::mem::take(&mut l.frames);
+                    if !l.watched || l.delivered { procs().retain(|q| q.id != parent); }
+                }
+            }
+            None => free = own,
+        }
+        (free, wakes)
+    };
+    for (pid, rax) in wakes { sched::wake(pid, rax); }
+    crate::linux::notify_parents();
+    memory::free_frames(&frames);
+}
+
 /// Vom Planer: Task eines Programms wurde abgeraeumt -> Speicher freigeben
 pub fn release(id: u32) {
     // Linux-Thread: nur den Eintrag entfernen; der Speicher gehoert dem Haupt-Thread
     let thread_leader = { let _g = LOCK.lock(); find(id).map_or(0, |p| p.thread_of) };
+    let vfork_of = { let _g = LOCK.lock(); find(id).map_or(0, |p| p.vfork_of) };
+    if vfork_of != 0 { return release_vfork(id, vfork_of); }
     if thread_leader != 0 {
         let frames = {
             let _g = LOCK.lock();
@@ -287,14 +324,15 @@ pub(crate) fn register_linux_thread(name: &str, leader: u32, cr3: u64, frame: &F
     if id == 0 { return None; }
     procs().push(Proc {
         id, name: String::from(name), cr3, frames: Vec::new(), brk: 0, out: String::new(),
-        done: None, delivered: true, released: false, watched: false, linux: None, thread_of: leader, clear_tid, sys_nr: 0, in_service: false,
+        done: None, delivered: true, released: false, watched: false, linux: None, thread_of: leader, clear_tid, sys_nr: 0, in_service: false, vfork_of: 0, vfork_task: 0,
     });
     Some(id)
 }
 
 /// Lebende Threads eines Prozesses
+/// Alle Tasks, die den Speicher dieses Prozesses mitbenutzen (Threads, vfork-Kinder)
 pub(crate) fn threads_of(leader: u32) -> Vec<u32> {
-    procs().iter().filter(|p| p.thread_of == leader && !p.released).map(|p| p.id).collect()
+    procs().iter().filter(|p| (p.thread_of == leader || p.vfork_of == leader) && !p.released).map(|p| p.id).collect()
 }
 
 /// Programm samt allen Kindprozessen beenden

@@ -54,6 +54,7 @@ struct Task {
     last_cpu: u8,
     cr3: u64, // 0 = Kernel-Adressraum, sonst eigener Adressraum eines Programms
     fs_base: u64, // FS-Basis (Thread-Local-Storage von Linux-Programmen)
+    gs_base: u64, // GS-Basis (z. B. WebAssembly-Speicher in Firefox)
     /// Aufwecken kam, bevor der Task schlafen ging (futex): naechstes Blockieren entfaellt
     wake_pending: bool,
     /// scharfgeschaltet (arm): ein Wecken vor dem Blockieren wird hier aufgehoben
@@ -113,7 +114,7 @@ fn idle_task(cpu: usize) -> Task {
     Task {
         id: 0, name: IDLE_NAMES[cpu], state: State::Ready, frame: Box::new(Frame::zeroed()),
         stack_slot: None, cpu_ticks: 0, killable: false, prio: PRIO_IDLE, last_run: 0,
-        running_on: Some(cpu as u8), affinity: Some(cpu as u8), last_cpu: cpu as u8, cr3: 0, fs_base: 0, wake_pending: false, armed: None,
+        running_on: Some(cpu as u8), affinity: Some(cpu as u8), last_cpu: cpu as u8, cr3: 0, fs_base: 0, gs_base: 0, wake_pending: false, armed: None,
     }
 }
 
@@ -165,7 +166,7 @@ pub fn spawn_ex(name: &'static str, f: fn(), killable: bool, prio: u8) -> u32 {
     sc.next_id += 1;
     sc.tasks.push(Task {
         id, name, state: State::Ready, frame: fr, stack_slot: Some(slot), cpu_ticks: 0,
-        killable, prio, last_run: ticks(), running_on: None, affinity: None, last_cpu: 0, cr3: 0, fs_base: 0, wake_pending: false, armed: None,
+        killable, prio, last_run: ticks(), running_on: None, affinity: None, last_cpu: 0, cr3: 0, fs_base: 0, gs_base: 0, wake_pending: false, armed: None,
     });
     id
 }
@@ -185,13 +186,14 @@ pub fn spawn_user(name: &'static str, cr3: u64, entry: u64, rsp: u64) -> u32 {
     sc.next_id += 1;
     sc.tasks.push(Task {
         id, name, state: State::Ready, frame: fr, stack_slot: None, cpu_ticks: 0,
-        killable: true, prio: PRIO_NORMAL, last_run: ticks(), running_on: None, affinity: None, last_cpu: 0, cr3, fs_base: 0, wake_pending: false, armed: None,
+        killable: true, prio: PRIO_NORMAL, last_run: ticks(), running_on: None, affinity: None, last_cpu: 0, cr3, fs_base: 0, gs_base: 0, wake_pending: false, armed: None,
     });
     id
 }
 
 /// Programm-Task als Kopie eines Registerzustands starten (fork)
 pub fn spawn_user_frame(name: &'static str, cr3: u64, frame: &Frame, fs_base: u64) -> u32 {
+    let gs = current_gs_base(); // fork und neue Threads erben sie
     let fr = Box::new(*frame);
     let _g = LOCK.lock();
     let sc = s();
@@ -199,7 +201,7 @@ pub fn spawn_user_frame(name: &'static str, cr3: u64, frame: &Frame, fs_base: u6
     sc.next_id += 1;
     sc.tasks.push(Task {
         id, name, state: State::Ready, frame: fr, stack_slot: None, cpu_ticks: 0,
-        killable: true, prio: PRIO_NORMAL, last_run: ticks(), running_on: None, affinity: None, last_cpu: 0, cr3, fs_base, wake_pending: false, armed: None,
+        killable: true, prio: PRIO_NORMAL, last_run: ticks(), running_on: None, affinity: None, last_cpu: 0, cr3, fs_base, gs_base: gs, wake_pending: false, armed: None,
     });
     id
 }
@@ -228,6 +230,7 @@ pub fn exec_replace(id: u32, cr3: u64, entry: u64, rsp: u64) -> bool {
     *t.frame = fr;
     t.cr3 = cr3;
     t.fs_base = 0;
+    t.gs_base = 0;
     t.state = State::Ready;
     true
 }
@@ -395,6 +398,16 @@ pub fn set_current_cr3(cr3: u64) {
 }
 
 pub fn yield_now() {
+    // Im Systemaufruf oder Interrupt (Interrupts aus) darf der Task nicht wechseln: Sein Kernel-Teil
+    // liegt auf dem Ausnahme-Stapel dieses Kerns und wuerde dort ueberschrieben.
+    let flags: u64;
+    unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags) };
+    if flags & 0x200 == 0 {
+        static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        if !SEEN.swap(true, Ordering::Relaxed) { crate::klog::log("Fehler: Taskwechsel in einem Systemaufruf verlangt (abgelehnt)"); }
+        core::hint::spin_loop();
+        return;
+    }
     unsafe { core::arch::asm!("int 0x81") }
 }
 
@@ -425,6 +438,24 @@ pub fn exit() -> ! {
 
 unsafe fn wrmsr_fs(v: u64) {
     core::arch::asm!("wrmsr", in("ecx") 0xC000_0100u32, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nostack));
+}
+
+/// GS-Basis der Programme: im Kernel steht sie im Tausch-Register (swapgs)
+unsafe fn wrmsr_user_gs(v: u64) {
+    core::arch::asm!("wrmsr", in("ecx") 0xC000_0102u32, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nostack));
+}
+
+pub fn current_gs_base() -> u64 {
+    let _g = LOCK.lock();
+    let sc = s();
+    idx(sc, sc.cur[cpu_id()]).map_or(0, |i| sc.tasks[i].gs_base)
+}
+
+pub fn set_gs_base(v: u64) {
+    let _g = LOCK.lock();
+    let sc = s();
+    if let Some(i) = idx(sc, sc.cur[cpu_id()]) { sc.tasks[i].gs_base = v; }
+    unsafe { wrmsr_user_gs(v); }
 }
 
 /// FS-Basis des laufenden Tasks setzen (arch_prctl von Linux-Programmen)
@@ -574,7 +605,7 @@ fn pick(sc: &mut Sched, f: &mut Frame, cpu: usize, save: bool, rotate: bool) {
     t.last_run = now;
     sc.cur[cpu] = t.id;
     let want = if t.cr3 != 0 { t.cr3 } else { crate::memory::kernel_pml4() };
-    if t.cr3 != 0 { unsafe { wrmsr_fs(t.fs_base); } }
+    if t.cr3 != 0 { unsafe { wrmsr_fs(t.fs_base); wrmsr_user_gs(t.gs_base); } }
     SWITCHES.fetch_add(1, Ordering::Relaxed);
     // Adressraum wechseln; ein CR3-Wechsel leert auch den TLB.
     // Sonst: wurden inzwischen Stacks freigegeben? Dann TLB dieses Kerns leeren.

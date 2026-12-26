@@ -186,6 +186,8 @@ impl Mouse {
     pub fn left(&self) -> bool { self.buttons & 1 != 0 }
     pub fn left_pressed(&self) -> bool { self.buttons & 1 != 0 && self.prev & 1 == 0 }
     pub fn left_released(&self) -> bool { self.buttons & 1 == 0 && self.prev & 1 != 0 }
+    /// Taste n (0 links, 1 rechts, 2 Mitte) gerade gedrueckt (true) bzw. losgelassen (false)?
+    pub fn changed(&self, n: u8) -> Option<bool> { if (self.buttons ^ self.prev) >> n & 1 != 0 { Some(self.buttons >> n & 1 != 0) } else { None } }
     pub fn right_pressed(&self) -> bool { self.buttons & 2 != 0 && self.prev & 2 == 0 }
 }
 
