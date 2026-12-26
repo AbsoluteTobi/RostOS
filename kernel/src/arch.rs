@@ -27,6 +27,7 @@ pub fn halt_forever() -> ! {
 
 /// Startet den PC neu (ueber den Tastatur-Controller).
 pub fn reboot() -> ! {
+    crate::fs::sync();
     unsafe {
         while inb(0x64) & 0x02 != 0 {}
         outb(0x64, 0xFE);

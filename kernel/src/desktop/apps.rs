@@ -1043,7 +1043,7 @@ impl App for Tasks {
         for (i, t) in kern.iter().take(per_col * 2).enumerate() {
             let x = 16 + (i / per_col) as i32 * 350;
             let y = sy + 26 + (i % per_col) as i32 * 20;
-            let st = match t.state { State::Ready => "bereit", State::Sleeping(_) => "schläft", State::Blocked => "wartet", State::Dead => "beendet" };
+            let st = match t.state { State::Ready => "bereit", State::Sleeping(_) => "schläft", State::Blocked | State::Held => "wartet", State::Dead => "beendet" };
             let dot = match t.state { State::Ready => acc, State::Blocked => 0xFFD54A, _ => TEXT_DIM };
             s.circle(x + 4, y + 8, 3, dot);
             font::draw(s, x + 14, y, t.name, 13, false, TEXT);
@@ -1236,7 +1236,7 @@ impl App for MemoryApp {
         let gh = 90;
         let gy = fy + 26;
         let maxv = m.free_blocks.iter().enumerate().map(|(o, c)| c << o).max().unwrap_or(1).max(1);
-        let colw = 20;
+        let colw = 14;
         for o in 0..=memory::MAX_ORDER {
             let v = m.free_blocks[o] << o;
             let h = ((v * gh as u64) / maxv) as i32;

@@ -52,6 +52,9 @@ pub(crate) struct Proc {
     pub(crate) thread_of: u32,
     /// set_tid_address / CLONE_CHILD_CLEARTID: beim Ende 0 schreiben + futex wecken
     pub(crate) clear_tid: u64,
+    /// laufender Linux-Systemaufruf (fuer SA_RESTART) und: wartet er auf den Dateidienst?
+    pub(crate) sys_nr: u64,
+    pub(crate) in_service: bool,
 }
 
 pub(crate) static LOCK: SpinLock = SpinLock::new();
@@ -162,7 +165,7 @@ pub fn start(name: &str, elf: &[u8], watched: bool) -> Result<u32, &'static str>
     if id == 0 { drop(_g); memory::free_frames(&frames); return Err("Task konnte nicht starten"); }
     procs().push(Proc {
         id, name: String::from(name), cr3, frames, brk: top, out: String::new(),
-        done: None, delivered: false, released: false, watched, linux: None, thread_of: 0, clear_tid: 0,
+        done: None, delivered: false, released: false, watched, linux: None, thread_of: 0, clear_tid: 0, sys_nr: 0, in_service: false,
     });
     Ok(id)
 }
@@ -175,7 +178,7 @@ pub(crate) fn register_linux(name: &str, cr3: u64, frames: Vec<u64>, entry: u64,
     if id == 0 { drop(_g); memory::free_frames(&frames); return Err("Task konnte nicht starten"); }
     procs().push(Proc {
         id, name: String::from(name), cr3, frames, brk: 0, out: String::new(),
-        done: None, delivered: false, released: false, watched, linux: Some(alloc::boxed::Box::new(st)), thread_of: 0, clear_tid: 0,
+        done: None, delivered: false, released: false, watched, linux: Some(alloc::boxed::Box::new(st)), thread_of: 0, clear_tid: 0, sys_nr: 0, in_service: false,
     });
     Ok(id)
 }
@@ -187,7 +190,7 @@ pub(crate) fn register_linux_child(name: &str, cr3: u64, frames: Vec<u64>, frame
     if id == 0 { memory::free_frames(&frames); return None; }
     procs().push(Proc {
         id, name: String::from(name), cr3, frames, brk: 0, out: String::new(),
-        done: None, delivered: false, released: false, watched: false, linux: Some(alloc::boxed::Box::new(st)), thread_of: 0, clear_tid: 0,
+        done: None, delivered: false, released: false, watched: false, linux: Some(alloc::boxed::Box::new(st)), thread_of: 0, clear_tid: 0, sys_nr: 0, in_service: false,
     });
     Some(id)
 }
@@ -232,6 +235,7 @@ pub fn release(id: u32) {
             if p.linux.is_some() { crate::linux::on_exit_locked(id) } else { Vec::new() }
         };
         for (pid, rax) in wakes { sched::wake(pid, rax); }
+        crate::linux::notify_parents();
         for t in pending { sched::kill(t); }
         windows_close_pid(id);
         return;
@@ -250,6 +254,7 @@ pub fn release(id: u32) {
         (f, wakes)
     };
     for (pid, rax) in wakes { sched::wake(pid, rax); }
+    crate::linux::notify_parents();
     memory::free_frames(&frames);
     windows_close_pid(id);
 }
@@ -282,7 +287,7 @@ pub(crate) fn register_linux_thread(name: &str, leader: u32, cr3: u64, frame: &F
     if id == 0 { return None; }
     procs().push(Proc {
         id, name: String::from(name), cr3, frames: Vec::new(), brk: 0, out: String::new(),
-        done: None, delivered: true, released: false, watched: false, linux: None, thread_of: leader, clear_tid,
+        done: None, delivered: true, released: false, watched: false, linux: None, thread_of: leader, clear_tid, sys_nr: 0, in_service: false,
     });
     Some(id)
 }

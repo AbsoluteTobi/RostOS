@@ -24,7 +24,7 @@ const ALLOC_START: u64 = LOW_WINDOW; // darunter: Kernel (1-8 MiB), Grafikpuffer
 /// Kernel-Fenster: Kernel (1-8 MiB) + Bildpuffer (8-46 MiB, bis 3840x2400)
 pub const LOW_WINDOW: u64 = 46 * MIB;
 pub const SYSTEM_RESERVED: u64 = ALLOC_START;
-pub const MAX_ORDER: usize = 12; // 2^12 Seiten = 16 MiB
+pub const MAX_ORDER: usize = 18; // 2^18 Seiten = 1 GiB (grosse Dateien, z. B. LLVM fuer OpenGL)
 
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 2;
@@ -139,15 +139,29 @@ pub fn free_pages(phys: u64, order: usize) {
 }
 
 unsafe fn add_region(start: u64, end: u64) {
-    let mut f = align_up(start, PAGE) / PAGE;
+    let f = align_up(start, PAGE) / PAGE;
     let e = align_down(end, PAGE) / PAGE;
+    if f < e { bd().total += e - f; }
+    free_range(f, e);
+}
+
+/// Seiten [f, e) in moeglichst grossen, ausgerichteten Bloecken freigeben
+fn free_range(mut f: u64, e: u64) {
     while f < e {
         let mut o = MAX_ORDER;
         while o > 0 && (f & ((1 << o) - 1) != 0 || f + (1 << o) > e) { o -= 1; }
-        bd().total += 1 << o;
         free_pages(f * PAGE, o);
         f += 1 << o;
     }
+}
+
+/// Genau n zusammenhaengende Seiten: der ungenutzte Rest des Buddy-Blocks geht sofort
+/// zurueck (sonst wuerde z. B. eine 143-MiB-Datei 256 MiB belegen)
+fn alloc_exact(n: u64) -> Option<u64> {
+    let o = order_for((n * PAGE) as usize);
+    let p = alloc_pages(o)?;
+    free_range(p / PAGE + n, p / PAGE + (1 << o));
+    Some(p)
 }
 
 // =============================================================== Statistik
@@ -584,6 +598,35 @@ pub fn unmap_user(pml4: u64, va: u64, len: u64) {
     quar.retain(|&(p, t)| if t <= now { free_pages(p, 0); false } else { true });
 }
 
+/// Ist die Seite eingeblendet oder reserviert?
+pub fn user_reserved(pml4: u64, va: u64) -> bool {
+    user_pte_any(pml4, va).map_or(false, |e| unsafe { *e & (PRESENT | LAZY_BIT) != 0 })
+}
+
+/// ... und ausfuehrbar?
+pub fn user_reserved_exec(pml4: u64, va: u64) -> bool {
+    user_pte_any(pml4, va).map_or(false, |e| unsafe { *e & NX_BIT == 0 })
+}
+
+/// mremap: Seiten von `from` nach `to` umhaengen (ohne zu kopieren). `to` muss frei sein.
+pub fn move_user(pml4: u64, from: u64, to: u64, len: u64, frames: &mut Vec<u64>) -> bool {
+    let mut o = 0;
+    while o < len {
+        let Some(d) = (unsafe { user_pte_make(pml4, to + o, frames) }) else { return false };
+        let _g = LAZY_LOCK.lock();
+        if let Some(e) = user_pte_any(pml4, from + o) {
+            unsafe {
+                *d = *e;
+                *e = 0;
+                core::arch::asm!("invlpg [{}]", in(reg) from + o, options(nostack));
+            }
+        }
+        o += PAGE;
+    }
+    TLB_GEN.fetch_add(1, Ordering::Release);
+    true
+}
+
 /// Belegter Speicher durch bei Bedarf angelegte Seiten (KiB)
 pub fn lazy_kib(pml4: u64) -> u64 {
     let _g = LAZY_LOCK.lock();
@@ -911,10 +954,10 @@ unsafe impl GlobalAlloc for KernelAllocator {
             let _g = SLAB_LOCK.lock();
             slab_alloc(ci)
         } else {
-            let o = order_for(size);
-            match alloc_pages(o) {
+            let n = (size as u64).div_ceil(PAGE);
+            match alloc_exact(n) {
                 Some(p) => {
-                    LARGE_PAGES.fetch_add(1 << o, Ordering::Relaxed);
+                    LARGE_PAGES.fetch_add(n, Ordering::Relaxed);
                     LARGE_BYTES_USED.fetch_add(layout.size() as u64, Ordering::Relaxed);
                     p as *mut u8
                 }
@@ -929,9 +972,9 @@ unsafe impl GlobalAlloc for KernelAllocator {
             let _g = SLAB_LOCK.lock();
             slab_free(ptr, ci)
         } else {
-            let o = order_for(size);
-            free_pages(ptr as u64, o);
-            LARGE_PAGES.fetch_sub(1 << o, Ordering::Relaxed);
+            let n = (size as u64).div_ceil(PAGE);
+            free_range(ptr as u64 / PAGE, ptr as u64 / PAGE + n);
+            LARGE_PAGES.fetch_sub(n, Ordering::Relaxed);
             LARGE_BYTES_USED.fetch_sub(layout.size() as u64, Ordering::Relaxed);
         }
     }
@@ -941,7 +984,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
 
 const STACK_REGION: u64 = 0x0000_5000_0000_0000;
 pub const STACK_SLOT: u64 = 2 * MIB;
-pub const MAX_STACKS: usize = 128;
+pub const MAX_STACKS: usize = 1024; // 3D-Programme starten viele Threads
 
 static mut STACK_USED: [bool; MAX_STACKS] = [false; MAX_STACKS];
 static mut STACK_PT: [u64; MAX_STACKS] = [0; MAX_STACKS];

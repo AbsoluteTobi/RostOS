@@ -59,6 +59,9 @@ gcc -O2 -s -o build/linux/unixtest linux-apps/unixtest.c
 gcc -O2 -s -w -o build/linux/shmtest linux-apps/shmtest.c
 gcc -O2 -s -w -o build/linux/srvtest linux-apps/srvtest.c
 gcc -O2 -s -w -pthread -o build/linux/memtest linux-apps/memtest.c
+gcc -O2 -s -w -o build/linux/grosstest linux-apps/grosstest.c
+gcc -O2 -s -w -o build/linux/sigtest linux-apps/sigtest.c
+gcc -O2 -s -w -o build/linux/fdtest linux-apps/fdtest.c
 L=/lib/x86_64-linux-gnu
 # Linux-Werkzeuge aus dem Build-System (Ubuntu): Bash + GNU Coreutils (GPL) und ihre Bibliotheken
 TOOLS="bash ls cat mkdir rm cp mv uname date wc head tail grep env touch seq sleep whoami id basename dirname tr cut uniq du df stat find sort tee printf expr sha256sum md5sum base64 nproc factor xargs yes true false rev echo pwd chmod ln nl od fold paste realpath readlink sha1sum sha512sum shuf tac truncate cksum sed awk gzip tar curl wget weston-simple-shm weston-terminal weston-image weston-flower weston-smoke weston-clickdot weston-editor nc Xwayland xeyes xclock xterm xkbcomp twm"
@@ -83,8 +86,12 @@ python3 tools/mkpaket.py build/paket.bin \
   build/linux/shmtest=/bin/shmtest \
   build/linux/srvtest=/bin/srvtest \
   build/linux/memtest=/bin/memtest \
+  build/linux/grosstest=/bin/grosstest \
+  build/linux/sigtest=/bin/sigtest \
+  build/linux/fdtest=/bin/fdtest \
   linux-apps/willkommen.sh=/bin/willkommen \
   linux-apps/x11.sh=/bin/x11 \
+  linux-apps/teiltest.sh=/bin/teiltest \
   linux-apps/data/twmrc=/etc/X11/twm/system.twmrc \
   /usr/bin/dash=/bin/sh \
   $L/ld-linux-x86-64.so.2=/lib64/ld-linux-x86-64.so.2 \

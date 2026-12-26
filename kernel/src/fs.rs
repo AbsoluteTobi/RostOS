@@ -23,6 +23,7 @@ use crate::blk;
 use crate::arch::without_interrupts;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +36,8 @@ const DATA_START: u64 = 3;
 const INLINE_MAX: usize = 2048;
 const F_COMP: u8 = 1;
 const F_INLINE: u8 = 2;
+/// Aenderungen werden gebuendelt und spaetestens nach dieser Zeit (ms) dauerhaft gemacht
+const COMMIT_MS: u64 = 1000;
 
 // ------------------------------------------------------------------ CRC32
 
@@ -104,7 +107,7 @@ pub struct Info {
 }
 
 struct CacheEntry {
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     last: u64,
 }
 
@@ -122,6 +125,10 @@ struct Fs {
     cache_bytes: u64,
     hits: u64,
     misses: u64,
+    /// noch nicht dauerhaft gemachte Aenderungen, letzter Commit (Tick), Start der Blocksuche
+    dirty: bool,
+    last_commit: u64,
+    hint: u64,
 }
 
 static LOCK: AtomicBool = AtomicBool::new(false);
@@ -157,7 +164,7 @@ pub fn normalize(p: &str) -> Result<String, &'static str> {
             while let Some(c) = out.pop() { if c == '/' { break; } }
             continue;
         }
-        if part.len() > 64 { return Err("Name zu lang"); }
+        if part.len() > 255 { return Err("Name zu lang"); }
         out.push('/');
         out.push_str(part);
     }
@@ -283,6 +290,7 @@ pub fn auto_mount() -> String {
 
 /// Alles zurueckschreiben und aushaengen (z. B. vor der Installation)
 pub fn unmount() {
+    sync();
     let _ = disk_flush();
     with(|f| *f = None);
     set_volume(None);
@@ -330,20 +338,24 @@ impl Fs {
     fn alloc(&mut self, n: u64, contiguous_only: bool) -> Option<Vec<(u64, u32)>> {
         if n == 0 { return Some(Vec::new()); }
         if n > self.free { return None; }
-        // 1. Durchgang: ein Stueck, das komplett passt
-        let mut run_start = 0;
-        let mut run_len = 0;
-        for b in DATA_START..self.blocks {
-            if self.used(b) {
-                run_len = 0;
-                continue;
-            }
-            if run_len == 0 { run_start = b; }
-            run_len += 1;
-            if run_len == n {
-                let e = (run_start, n as u32);
-                self.mark_ext(e, true);
-                return Some(vec![e]);
+        // 1. Durchgang: ein Stueck, das komplett passt (ab der letzten Stelle, dann von vorn)
+        let from = if self.hint < self.blocks { self.hint } else { DATA_START };
+        for (lo, hi) in [(from, self.blocks), (DATA_START, (from + n).min(self.blocks))] {
+            let mut run_start = 0;
+            let mut run_len = 0;
+            let mut b = lo;
+            while b < hi {
+                if b % 64 == 0 && self.bitmap[(b / 64) as usize] == u64::MAX { run_len = 0; b += 64; continue; }
+                if self.used(b) { run_len = 0; b += 1; continue; }
+                if run_len == 0 { run_start = b; }
+                run_len += 1;
+                b += 1;
+                if run_len == n {
+                    let e = (run_start, n as u32);
+                    self.mark_ext(e, true);
+                    self.hint = b;
+                    return Some(vec![e]);
+                }
             }
         }
         if contiguous_only { return None; }
@@ -406,6 +418,20 @@ impl Fs {
         w.0
     }
 
+    /// Aenderung vormerken. Viele kleine Aenderungen kurz hintereinander (z. B. beim
+    /// Installieren) werden zusammen geschrieben statt jedes Mal der ganze Katalog.
+    fn touch(&mut self) -> Result<(), &'static str> {
+        self.dirty = true;
+        if crate::idt::ticks().saturating_sub(self.last_commit) >= COMMIT_MS { self.commit() } else { Ok(()) }
+    }
+
+    /// Bloecke holen; reicht der Platz nicht, erst vorgemerkte Freigaben wirksam machen
+    fn alloc_or_commit(&mut self, n: u64) -> Option<Vec<(u64, u32)>> {
+        if let Some(e) = self.alloc(n, false) { return Some(e); }
+        if self.pending.is_empty() || self.commit().is_err() { return None; }
+        self.alloc(n, false)
+    }
+
     /// Neuen Stand dauerhaft machen (Copy-on-Write + Superblock-Wechsel)
     fn commit(&mut self) -> Result<(), &'static str> {
         let raw = self.serialize();
@@ -428,6 +454,8 @@ impl Fs {
         self.catalog = ext;
         self.slot = new_slot;
         self.generation = generation;
+        self.dirty = false;
+        self.last_commit = crate::idt::ticks();
         let pending = core::mem::take(&mut self.pending);
         let mut ranges = Vec::new();
         for e in pending {
@@ -438,11 +466,12 @@ impl Fs {
         Ok(())
     }
 
-    fn cache_put(&mut self, path: &str, data: &[u8]) {
+    fn cache_put(&mut self, path: &str, data: Arc<Vec<u8>>) {
         self.cache_drop(path);
-        if data.len() > 16 * 1024 * 1024 { return; }
+        let free = crate::memory::stats().frames_free * 4096;
+        if data.len() as u64 > (free / 8).max(16 << 20) { return; }
         self.cache_bytes += data.len() as u64;
-        self.cache.insert(path.to_string(), CacheEntry { data: data.to_vec(), last: crate::idt::ticks() });
+        self.cache.insert(path.to_string(), CacheEntry { data, last: crate::idt::ticks() });
     }
 
     fn cache_drop(&mut self, path: &str) {
@@ -505,6 +534,9 @@ pub fn mount() -> Result<usize, &'static str> {
         cache_bytes: 0,
         hits: 0,
         misses: 0,
+        dirty: false,
+        last_commit: crate::idt::ticks(),
+        hint: DATA_START,
     };
     for b in 0..DATA_START { fs.mark(b, true); }
     fs.mark_ext(cat, true);
@@ -561,6 +593,9 @@ pub fn format(label: &str) -> Result<(), &'static str> {
         cache_bytes: 0,
         hits: 0,
         misses: 0,
+        dirty: false,
+        last_commit: crate::idt::ticks(),
+        hint: DATA_START,
     };
     for b in 0..DATA_START { fs.mark(b, true); }
     fs.entries.insert(String::from("/"), Entry {
@@ -589,16 +624,41 @@ fn ensure_dirs(fs: &mut Fs, path: &str) {
     }
 }
 
+/// Puffer anlegen, ohne bei Speichermangel den Kernel anzuhalten
+fn buffer(len: usize) -> Result<Vec<u8>, &'static str> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| "Zu wenig Arbeitsspeicher")?;
+    v.resize(len, 0);
+    Ok(v)
+}
+
 pub fn write(path: &str, data: &[u8]) -> Result<(), &'static str> {
+    let mut v = buffer(data.len())?;
+    v.copy_from_slice(data);
+    write_shared(path, Arc::new(v))
+}
+
+/// Wie write, die Daten wandern ohne weitere Kopie in den Datei-Cache
+pub fn write_shared(path: &str, data: Arc<Vec<u8>>) -> Result<(), &'static str> {
     let path = normalize(path)?;
     if path == "/" { return Err("Ungültiger Name"); }
     // Kompression lohnt sich ab 10 % Ersparnis
-    let comp = if data.len() >= 64 { Some(lz4_flex::block::compress(data)) } else { None };
-    let (stored, flags) = match comp {
-        Some(c) if c.len() * 10 < data.len() * 9 => (c, F_COMP),
-        _ => (data.to_vec(), 0),
-    };
-    let crc = crc32(&stored);
+    let mut stored = Vec::new();
+    let mut flags = 0;
+    if data.len() >= 64 {
+        if let Ok(mut c) = buffer(lz4_flex::block::get_maximum_output_size(data.len())) {
+            if let Ok(n) = lz4_flex::block::compress_into(&data, &mut c) {
+                if n * 10 < data.len() * 9 {
+                    c.truncate(n);
+                    c.shrink_to_fit();
+                    stored = c;
+                    flags = F_COMP;
+                }
+            }
+        }
+    }
+    let packed: &[u8] = if flags & F_COMP != 0 { &stored } else { &data };
+    let crc = crc32(packed);
     with(|f| {
         let fs = f.as_mut().ok_or("Kein Dateisystem")?;
         if let Some(e) = fs.entries.get(&path) {
@@ -606,22 +666,27 @@ pub fn write(path: &str, data: &[u8]) -> Result<(), &'static str> {
         }
         ensure_dirs(fs, &path);
         let mut e = Entry {
-            path: path.clone(), dir: false, flags, size: data.len() as u64, stored: stored.len() as u64,
+            path: path.clone(), dir: false, flags, size: data.len() as u64, stored: packed.len() as u64,
             crc, mtime: now_stamp(), extents: Vec::new(), inline: Vec::new(),
         };
-        if stored.len() <= INLINE_MAX {
+        if packed.len() <= INLINE_MAX {
             e.flags |= F_INLINE;
-            e.inline = stored;
+            e.inline = packed.to_vec();
         } else {
-            let nb = ((stored.len() + BS - 1) / BS) as u64;
-            let exts = fs.alloc(nb, false).ok_or("Laufwerk voll")?;
+            let nb = packed.len().div_ceil(BS) as u64;
+            let exts = fs.alloc_or_commit(nb).ok_or("Laufwerk voll")?;
             let mut off = 0;
             for &(start, len) in &exts {
-                let bytes = len as usize * BS;
-                let mut chunk = vec![0u8; bytes];
-                let n = (stored.len() - off).min(bytes);
-                chunk[..n].copy_from_slice(&stored[off..off + n]);
-                if let Err(er) = disk_write(start, &chunk) {
+                let n = (packed.len() - off).min(len as usize * BS);
+                let full = n / BS * BS;
+                let mut res = if full > 0 { disk_write(start, &packed[off..off + full]) } else { Ok(()) };
+                if res.is_ok() && n > full {
+                    // letzter, angebrochener Block
+                    let mut tail = vec![0u8; BS];
+                    tail[..n - full].copy_from_slice(&packed[off + full..off + n]);
+                    res = disk_write(start + (full / BS) as u64, &tail);
+                }
+                if let Err(er) = res {
                     for &x in &exts { fs.mark_ext(x, false); }
                     return Err(er);
                 }
@@ -632,12 +697,22 @@ pub fn write(path: &str, data: &[u8]) -> Result<(), &'static str> {
         if let Some(old) = fs.entries.insert(path.clone(), e) {
             fs.pending.extend(old.extents);
         }
-        fs.cache_put(&path, data);
-        fs.commit()
+        fs.cache_put(&path, data.clone());
+        fs.touch()
     })
 }
 
 pub fn read(path: &str) -> Result<Vec<u8>, &'static str> {
+    let d = read_shared(path)?;
+    Arc::try_unwrap(d).or_else(|d| {
+        let mut v = buffer(d.len())?;
+        v.copy_from_slice(&d);
+        Ok(v)
+    })
+}
+
+/// Datei lesen, ohne den Inhalt zu kopieren, wenn er schon im Cache liegt
+pub fn read_shared(path: &str) -> Result<Arc<Vec<u8>>, &'static str> {
     let path = normalize(path)?;
     with(|f| {
         let fs = f.as_mut().ok_or("Kein Dateisystem")?;
@@ -653,24 +728,61 @@ pub fn read(path: &str) -> Result<Vec<u8>, &'static str> {
         let stored = if e.flags & F_INLINE != 0 {
             e.inline.clone()
         } else {
-            let mut buf = Vec::with_capacity(e.stored as usize);
+            let total: usize = e.extents.iter().map(|x| x.1 as usize * BS).sum();
+            let mut buf = buffer(total)?;
+            let mut off = 0;
             for &(s, l) in &e.extents {
-                let mut chunk = vec![0u8; l as usize * BS];
-                disk_read(s, &mut chunk)?;
-                buf.extend_from_slice(&chunk);
+                let n = l as usize * BS;
+                disk_read(s, &mut buf[off..off + n])?;
+                off += n;
             }
             buf.truncate(e.stored as usize);
             buf
         };
         if crc32(&stored) != e.crc { return Err("Datei beschädigt (Prüfsumme)"); }
-        let data = if e.flags & F_COMP != 0 {
-            lz4_flex::block::decompress(&stored, e.size as usize).map_err(|_| "Datei beschädigt")?
+        let data = Arc::new(if e.flags & F_COMP != 0 {
+            let mut out = buffer(e.size as usize)?;
+            let n = lz4_flex::block::decompress_into(&stored, &mut out).map_err(|_| "Datei beschädigt")?;
+            if n != out.len() { return Err("Datei beschädigt"); }
+            out
         } else {
             stored
-        };
-        fs.cache_put(&path, &data);
+        });
+        fs.cache_put(&path, data.clone());
         Ok(data)
     })
+}
+
+/// Vorgemerkte Aenderungen jetzt dauerhaft machen
+pub fn sync() {
+    with(|f| if let Some(fs) = f.as_mut() { if fs.dirty { let _ = fs.commit(); } });
+}
+
+/// Hintergrund-Task: vorgemerkte Aenderungen regelmaessig sichern
+pub fn sync_task() {
+    loop {
+        crate::sched::sleep_ms(500);
+        with(|f| if let Some(fs) = f.as_mut() {
+            if fs.dirty && crate::idt::ticks().saturating_sub(fs.last_commit) >= COMMIT_MS { let _ = fs.commit(); }
+        });
+    }
+}
+
+/// Angaben zu einem einzelnen Pfad
+pub fn stat(path: &str) -> Option<DirEntry> {
+    let path = normalize(path).ok()?;
+    with(|f| {
+        let fs = f.as_ref()?;
+        let e = fs.entries.get(&path)?;
+        Some(dir_entry(e))
+    })
+}
+
+fn dir_entry(e: &Entry) -> DirEntry {
+    DirEntry {
+        name: e.path.rsplit('/').next().unwrap_or("").to_string(), dir: e.dir, size: e.size, stored: e.stored,
+        compressed: e.flags & F_COMP != 0, mtime: e.mtime,
+    }
 }
 
 pub fn exists(path: &str) -> bool {
@@ -688,7 +800,7 @@ pub fn mkdir(path: &str) -> Result<(), &'static str> {
             path, dir: true, flags: 0, size: 0, stored: 0, crc: 0,
             mtime: now_stamp(), extents: Vec::new(), inline: Vec::new(),
         });
-        fs.commit()
+        fs.touch()
     })
 }
 
@@ -700,12 +812,12 @@ pub fn delete(path: &str) -> Result<(), &'static str> {
         let e = fs.entries.get(&path).ok_or("Nicht gefunden")?;
         if e.dir {
             let prefix = alloc::format!("{}/", path);
-            if fs.entries.keys().any(|k| k.starts_with(&prefix)) { return Err("Ordner ist nicht leer"); }
+            if fs.entries.range(prefix.clone()..).next().map_or(false, |(k, _)| k.starts_with(&prefix)) { return Err("Ordner ist nicht leer"); }
         }
         let e = fs.entries.remove(&path).unwrap();
         fs.pending.extend(e.extents);
         fs.cache_drop(&path);
-        fs.commit()
+        fs.touch()
     })
 }
 
@@ -752,7 +864,7 @@ pub fn rename(from: &str, to: &str) -> Result<(), &'static str> {
             e.path = nk.clone();
             fs.entries.insert(nk, e);
         }
-        fs.commit()
+        fs.touch()
     })
 }
 
@@ -771,10 +883,20 @@ pub fn list(dir: &str) -> Result<Vec<DirEntry>, &'static str> {
             None => return Err("Ordner nicht gefunden"),
         }
         let mut out = Vec::new();
-        for e in fs.entries.values() {
-            if e.path == "/" || parent(&e.path) != dir { continue; }
-            let name = e.path.rsplit('/').next().unwrap_or("").to_string();
-            out.push(DirEntry { name, dir: e.dir, size: e.size, stored: e.stored, compressed: e.flags & F_COMP != 0, mtime: e.mtime });
+        // nur den passenden Bereich des sortierten Katalogs ansehen, Unterordner ueberspringen
+        let prefix = if dir == "/" { String::from("/") } else { alloc::format!("{}/", dir) };
+        let mut key = prefix.clone();
+        while let Some((k, e)) = fs.entries.range(key.clone()..).next() {
+            if !k.starts_with(&prefix) { break; }
+            let rest = &k[prefix.len()..];
+            match rest.find('/') {
+                // Inhalt eines Unterordners: hinter diesen springen ('0' folgt auf '/')
+                Some(i) => { key = alloc::format!("{}{}0", prefix, &rest[..i]); continue; }
+                None => {}
+            }
+            key = alloc::format!("{}\0", k);
+            if rest.is_empty() { continue; }
+            out.push(dir_entry(e));
         }
         out.sort_by(|a, b| b.dir.cmp(&a.dir).then(a.name.cmp(&b.name)));
         Ok(out)

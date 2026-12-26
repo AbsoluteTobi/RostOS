@@ -34,6 +34,8 @@ pub enum State {
     Ready,
     Sleeping(u64),
     Blocked, // wartet auf einen Systemdienst (z. B. Datei lesen)
+    /// ein Signal wird gerade zugestellt (hold): weder wecken noch einplanen
+    Held,
     Dead,
 }
 
@@ -355,26 +357,26 @@ pub fn block_current_futex(f: &mut Frame, state: State) {
     pick(sc, f, cpu, true, true);
 }
 
-/// Registerzustand eines schlafenden/blockierten Tasks lesen (fuer Signale)
-pub fn blocked_frame(id: u32) -> Option<Frame> {
+/// Wartenden Task fuer die Signal-Zustellung festhalten: bis release_held weckt ihn niemand
+pub fn hold(id: u32) -> Option<Frame> {
     let _g = LOCK.lock();
     let i = idx(s(), id)?;
-    let t = &s().tasks[i];
+    let t = &mut s().tasks[i];
     if t.running_on.is_some() { return None; }
-    if t.state == State::Blocked || matches!(t.state, State::Sleeping(_)) { Some(*t.frame) } else { None }
+    if t.state != State::Blocked && !matches!(t.state, State::Sleeping(_)) { return None; }
+    t.state = State::Held;
+    Some(*t.frame)
 }
 
-/// Neuen Registerzustand setzen und aufwecken, falls der Task noch blockiert ist
-pub fn resume_with(id: u32, fr: &Frame) -> bool {
+/// Festgehaltenen Task mit neuem Registerzustand weiterlaufen lassen
+pub fn release_held(id: u32, fr: &Frame) {
     let _g = LOCK.lock();
-    let Some(i) = idx(s(), id) else { return false };
+    let Some(i) = idx(s(), id) else { return };
     let t = &mut s().tasks[i];
-    if t.running_on.is_some() { return false; }
-    if t.state == State::Blocked || matches!(t.state, State::Sleeping(_)) {
+    if t.state == State::Held {
         *t.frame = *fr;
         t.state = State::Ready;
-        true
-    } else { false }
+    }
 }
 
 pub fn is_alive(id: u32) -> bool {

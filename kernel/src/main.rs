@@ -286,6 +286,7 @@ fn kmain(info: &BootInfo) -> ! {
     sched::spawn_ex("speichertest", services::memtest, false, sched::PRIO_NORMAL);
     proc::start_service();
     sched::spawn_ex("protokoll", klog::task, true, sched::PRIO_BACKGROUND);
+    sched::spawn_ex("dateisystem", fs::sync_task, false, sched::PRIO_NORMAL);
     sched::spawn_ex("wayland", wayland::task, false, sched::PRIO_NORMAL);
     if have_usb {
         sched::spawn_ex("usb", xhci::task, false, sched::PRIO_UI);
