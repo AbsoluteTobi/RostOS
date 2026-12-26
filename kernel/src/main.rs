@@ -399,6 +399,10 @@ fn panic(info: &PanicInfo) -> ! {
     if let Some(loc) = info.location() {
         let m = sfmt!("{}:{}", loc.file(), loc.line());
         s.text(20, 80, m.as_str(), 2, 0xFFFFFF);
+        if loc.file().ends_with("alloc/src/alloc.rs") {
+            let m = sfmt!("Kein Speicher fuer {} Bytes", memory::FAILED.load(core::sync::atomic::Ordering::Relaxed));
+            s.text(20, 110, m.as_str(), 2, 0xFFFFFF);
+        }
     }
     s.present();
     arch::halt_forever()

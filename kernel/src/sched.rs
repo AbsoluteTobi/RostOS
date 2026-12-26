@@ -206,6 +206,10 @@ pub fn spawn_user_frame(name: &'static str, cr3: u64, frame: &Frame, fs_base: u6
     id
 }
 
+/// So viele Tasks (Programme und ihre Threads) darf es insgesamt geben
+const MAX_TASKS: usize = 2000;
+pub fn room_for_task() -> bool { let _g = LOCK.lock(); s().tasks.len() < MAX_TASKS }
+
 /// FS-Basis des laufenden Tasks lesen
 pub fn current_fs_base() -> u64 {
     let _g = LOCK.lock();
@@ -485,6 +489,7 @@ pub fn kill(id: u32) -> bool {
 /// Beendete Tasks aufraeumen (Stack freigeben)
 pub fn reap() {
     crate::memory::refill_reserve();
+    crate::memory::vault_fill();
     let mut slots: Vec<usize> = Vec::new();
     let mut procs: Vec<u32> = Vec::new();
     {

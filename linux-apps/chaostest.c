@@ -1,5 +1,5 @@
 // Chaostest: schickt dem Kernel zufaellige Systemaufrufe und kaputte Fensternachrichten.
-//   chaostest [Startwert] [Runden]
+//   chaostest [Startwert] [Runden]    oder    chaostest bombe
 // Abstuerzen darf nur dieses Programm, nie RostOS. Laeuft im Kaefig (nur /tmp/chaos ist beschreibbar).
 #include <errno.h>
 #include <fcntl.h>
@@ -97,7 +97,26 @@ static void fenster(int runden) {
         close(fd); close(s);
     }
 }
+// Bomben: ein Programm will alles haben. Es darf scheitern, RostOS nicht
+static void bombe(int art) {
+    if (art == 0) for (;;) { char *p = mmap(0, 64 << 20, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (p == MAP_FAILED) _exit(3); for (long i = 0; i < 64 << 20; i += 4096) p[i] = 1; }
+    if (art == 1) for (;;) { int f = memfd_create("b", 0); if (f < 0 || ftruncate(f, 200 << 20)) _exit(3); }
+    if (art == 2) { static char b[1 << 20]; long g = 0; for (;;) { int p[2]; if (pipe(p)) _exit(3); fcntl(p[1], F_SETFL, O_NONBLOCK); int r; while ((r = write(p[1], b, sizeof b)) > 0) g += r; if (g > (2l << 30)) _exit(3); } }
+    if (art == 3) { for (int i = 0; i < 4000; i++) { pid_t k = fork(); if (k < 0) break; if (!k) { usleep(1500000); _exit(0); } } while (wait(0) > 0); _exit(3); }
+    if (art == 4) { int p[2]; pipe(p); if (!fork()) { close(p[1]); static char b[65536]; long g = 0; int r; usleep(300000); while ((r = read(p[0], b, sizeof b)) > 0) g += r; _exit(g != 100l << 20); }
+        close(p[0]); char *b = malloc(100 << 20); memset(b, 7, 100 << 20); long g = 0; while (g < 100 << 20) { long r = write(p[1], b + g, (100 << 20) - g); if (r <= 0) _exit(1); g += r; } close(p[1]); int st; wait(&st); _exit(st ? 1 : 3); }
+}
 int main(int n, char **a) {
+    if (n > 1 && !strcmp(a[1], "bombe")) {
+        static const char *w[] = { "aller Arbeitsspeicher", "geteilter Speicher", "volle Leitungen", "4000 Programme", "100 MB durch eine Leitung" };
+        for (int i = 0; i < 5; i++) {
+            fflush(stdout); pid_t k = fork(); if (!k) bombe(i);
+            int st; waitpid(k, &st, 0);
+            int gut = i != 4 || (WIFEXITED(st) && WEXITSTATUS(st) == 3);
+            printf("%s %s: %s\n", gut ? "[ok]    " : "[FEHLER]", w[i], WIFSIGNALED(st) ? "Programm beendet" : i == 4 ? "angekommen" : "abgelehnt"); 
+        }
+        return 0;
+    }
     uint64_t start = n > 1 ? strtoull(a[1], 0, 0) : 4711; int runden = n > 2 ? atoi(a[2]) : 60;
     signal(SIGPIPE, SIG_IGN);
     mkdir("/tmp/chaos", 0755); chdir("/tmp/chaos");

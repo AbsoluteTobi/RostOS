@@ -82,6 +82,10 @@ impl Pipe {
         d.truncate(n);
         d
     }
+    /// Platz fuer n weitere Bytes besorgen. false = Arbeitsspeicher knapp (dann ablehnen statt abstuerzen)
+    fn room(&mut self, n: usize) -> bool {
+        self.buf.capacity() - self.buf.len() >= n || (enough_ram(2 * (self.buf.len() + n) as u64) && self.buf.try_reserve(n).is_ok())
+    }
     /// Dateien an der jetzigen Stelle des Datenstroms
     fn add_files(&mut self, files: Vec<OpenFile>) { let at = self.rpos + self.buf.len() as u64; self.fds.push_back((at, files)); }
     /// Bereits ueberlesene Dateien (read statt recvmsg) schliessen
@@ -644,6 +648,7 @@ pub(crate) fn get_bytes(cr3: u64, ptr: u64, len: usize) -> Option<Vec<u8>> {
     if ptr.checked_add(len as u64)? > memory::USER_BASE + memory::USER_SIZE { return None; }
     { let _g = user_guard(cr3)?; if !memory::user_range_mapped(cr3, ptr, len as u64) { return None; } }
     // ueber die physischen Seiten lesen: klappt auch aus anderen Tasks (netzdienst)
+    if len > 64 << 10 && !enough_ram(len as u64) { return None; }
     let mut v = vec![0u8; len];
     for (k, d) in v.chunks_mut(COPY_STEP).enumerate() {
         let _g = user_guard(cr3)?;
@@ -865,6 +870,11 @@ pub fn try_syscall(f: &mut Frame) -> bool {
     true
 }
 
+/// So viele Dateien darf ein Programm gleichzeitig offen haben (wie die harte Grenze unter Linux)
+const FD_MAX: usize = 4096;
+/// Sind alle Dateinummern vergeben? (unter proc::LOCK)
+fn fds_full(id: u32) -> bool { st(id).map_or(true, |s| s.fds.iter().filter(|e| e.is_some()).count() + 2 > FD_MAX) }
+
 /// Aufrufe, die neue Dateinummern liefern: *_CLOEXEC uebernehmen (open auf dem Laufwerk und accept
 /// machen das selbst, weil sie warten koennen)
 fn new_fd_flags(id: u32, cr3: u64, nr: u64, (a0, a1, a2, a3): (u64, u64, u64, u64), ret: u64) {
@@ -1027,6 +1037,27 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
             }
             finish(f, id, code, format!("beendet (Code {})", a0 as i32));
         }
+        // Fork-Bombe: irgendwann ist Schluss, solange RostOS noch bedienbar ist
+        56 | 57 | 58 | 435 if !sched::room_for_task() || !enough_ram(0) => f.rax = err(EAGAIN),
+        // zu viele offene Dateien
+        2 | 22 | 32 | 41 | 43 | 53 | 85 | 213 | 257 | 283 | 284 | 288 | 290 | 291 | 293 | 319 | 437
+            if { let _g = proc::LOCK.lock(); fds_full(id) } => f.rax = err(24),
+        // Pipe oder Unix-Socket voll: warten, bis der Leser Platz gemacht hat
+        1 | 20 | 44 | 46 if tx_full(id, a0).is_some() => {
+            if tx_full(id, a0) == Some(true) || (nr > 20 && (if nr == 44 { a3 } else { a2 }) & 0x40 != 0) { f.rax = err(EAGAIN); return; }
+            start_netd();
+            add_check(id, Box::new(move || {
+                if !alive(id, cr3) { return Some(0); }
+                if tx_full(id, a0).is_some() { return None; }
+                Some(match (nr, unix_of(id, a0)) {
+                    (1, _) => fd_write(id, cr3, a0, a1, a2),
+                    (20, _) => writev(id, cr3, a0, a1, a2),
+                    (_, Some(u)) => unix_send_call(id, cr3, nr, u, a1, a2),
+                    _ => err(EBADF),
+                })
+            }));
+            sched::block_current(f, TaskState::Blocked);
+        }
         41..=55 | 288 | 307 if sock_syscall(f, id, cr3, nr, [a0, a1, a2, a3, a4, a5]) => {}
         // read auf timerfd/eventfd: 8-Byte-Zaehler
         0 if evobj_of(id, a0).is_some() => evobj_read(f, id, cr3, a0, a1, a2),
@@ -1076,19 +1107,7 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
         // write
         1 => { f.rax = fd_write(id, cr3, a0, a1, a2); flush_sigq(); }
         // writev
-        20 => {
-            let mut total = 0u64;
-            let mut res = 0u64;
-            for k in 0..a2.min(64) {
-                let Some(v) = get_bytes(cr3, a1 + k * 16, 16) else { res = err(EFAULT); break };
-                let (base, len) = (u64::from_le_bytes(v[0..8].try_into().unwrap()), u64::from_le_bytes(v[8..16].try_into().unwrap()));
-                if len == 0 { continue; }
-                let r = fd_write(id, cr3, a0, base, len);
-                if (r as i64) < 0 { res = r; break; }
-                total += r;
-            }
-            f.rax = if res != 0 && total == 0 { res } else { total };
-        }
+        20 => f.rax = writev(id, cr3, a0, a1, a2),
         // readv
         19 => {
             let mut total = 0u64;
@@ -1237,12 +1256,14 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
         // mprotect: Ausfuehrungsrecht setzen oder entziehen
         10 => {
             if a0 & (PAGE - 1) != 0 { f.rax = err(EINVAL); return; }
+            if a0 < USER_BASE || a1 > memory::USER_SIZE || a0 + a1 > USER_BASE + USER_SIZE { f.rax = err(ENOMEM); return; }
             let len = (a1 + PAGE - 1) & !(PAGE - 1);
             if a2 != 0 {
                 let _g = proc::LOCK.lock();
                 if let Some(p) = proc::find(tgid(id)) {
                     let hit = p.linux.as_deref().map_or(false, |s| s.big.iter().any(|&(b, l)| a0 >= b && a0 + len <= b + l));
                     if hit {
+                        if len > 16 << 30 { f.rax = err(ENOMEM); return; }
                         let mut v = a0;
                         while v < a0 + len {
                             if !memory::user_reserved(cr3, v) && !memory::reserve_user_page(cr3, v, &mut p.frames, false) { f.rax = err(ENOMEM); return; }
@@ -1258,6 +1279,7 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
         // madvise: DONTNEED/FREE geben Speicher zurueck (danach wieder Nullen)
         28 => {
             if a0 & (PAGE - 1) != 0 { f.rax = err(EINVAL); return; }
+            if a1 > memory::USER_SIZE { f.rax = err(ENOMEM); return; }
             if a2 == 4 { memory::discard_user(cr3, a0, (a1 + PAGE - 1) & !(PAGE - 1)); }
             f.rax = 0;
         }
@@ -1265,7 +1287,7 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
         26 | 149 | 150 => f.rax = 0,
         // munmap
         11 => {
-            if a0 & (PAGE - 1) != 0 || a1 == 0 { f.rax = err(EINVAL); return; }
+            if a0 & (PAGE - 1) != 0 || a1 == 0 || a1 > memory::USER_SIZE { f.rax = err(EINVAL); return; }
             let len = (a1 + PAGE - 1) & !(PAGE - 1);
             memory::unmap_user(cr3, a0, len);
             // Adressbereich fuer spaetere mmap merken (nur im mmap-Bereich)
@@ -1406,7 +1428,7 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
                             let mut copy = dup_file(fl);
                             copy.cloexec = nr == 292 && a2 & 0x80000 != 0;
                             let target = if nr == 32 { s.fds.iter().position(|e| e.is_none()).unwrap_or(s.fds.len()) } else { a1 as usize };
-                            if target > 1023 { close_file(&copy, &mut wakes); err(EBADF) }
+                            if target >= FD_MAX { close_file(&copy, &mut wakes); err(EBADF) }
                             else if nr != 32 && target == a0 as usize { close_file(&copy, &mut wakes); target as u64 }
                             else {
                                 while s.fds.len() <= target { s.fds.push(None); }
@@ -1651,9 +1673,9 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
                 match st(id) {
                     Some(s) => match s.fds.get(a0 as usize).and_then(|e| e.as_ref()).map(dup_file) {
                         Some(copy) => {
-                            let mut t = a2 as usize;
+                            let mut t = a2.min(FD_MAX as u64) as usize;
                             while t < s.fds.len() && s.fds[t].is_some() { t += 1; }
-                            if t > 1023 { err(24) } else {
+                            if t >= FD_MAX { close_file(&copy, &mut Vec::new()); err(24) } else {
                                 while s.fds.len() <= t { s.fds.push(None); }
                                 s.fds[t] = Some(copy);
                                 t as u64
@@ -1762,7 +1784,7 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
         97 | 302 => {
             let (res, old) = if nr == 97 { (a0, a1) } else { (a1, a3) };
             if old != 0 {
-                let (cur, max) = match res { 3 => (8 << 20, u64::MAX), 7 => (1024, 4096), _ => (u64::MAX, u64::MAX) };
+                let (cur, max) = match res { 3 => (8 << 20, u64::MAX), 7 => (1024, FD_MAX as u64), _ => (u64::MAX, u64::MAX) };
                 let mut b = [0u8; 16];
                 b[0..8].copy_from_slice(&cur.to_le_bytes());
                 b[8..16].copy_from_slice(&max.to_le_bytes());
@@ -2023,7 +2045,7 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
         _ => {
             let first = {
                 let _g = proc::LOCK.lock();
-                match st(id) { Some(s) if !s.warned.contains(&nr) => { s.warned.push(nr); true } _ => false }
+                match st(id) { Some(s) if nr < 1024 && s.warned.len() < 16 && !s.warned.contains(&nr) => { s.warned.push(nr); true } _ => false }
             };
             if first { say(id, &format!("[Linux-Schicht] Systemaufruf {} wird noch nicht unterstützt\n", nr)); }
             f.rax = err(ENOSYS);
@@ -2178,6 +2200,8 @@ fn push_out(id: u32, t: &str) {
 
 fn fd_write(id: u32, cr3: u64, fd: u64, buf: u64, len: u64) -> u64 {
     let Some(data) = get_bytes(cr3, buf, len.min(16 << 20) as usize) else { return err(EFAULT) };
+    // hoechstens 16 MiB auf einmal; das Programm schickt den Rest selbst nach
+    let len = data.len() as u64;
     let mut wake: Vec<(u32, u64)> = Vec::new();
     let r = {
         let _g = proc::LOCK.lock();
@@ -2208,6 +2232,7 @@ fn fd_write(id: u32, cr3: u64, fd: u64, buf: u64, len: u64) -> u64 {
                 None => err(32),
                 Some(p) if p.readers == 0 => err(32), // EPIPE
                 Some(p) => {
+                    if !p.room(data.len()) { return err(ENOMEM); }
                     p.buf.extend(data.iter().copied());
                     if let Some(m) = &mut p.msgs { if !data.is_empty() { m.push_back(data.len()); } }
                     // wartenden Leser direkt bedienen
@@ -2235,6 +2260,21 @@ fn fd_write(id: u32, cr3: u64, fd: u64, buf: u64, len: u64) -> u64 {
     };
     for (p, n) in wake { sched::wake(p, n); }
     r
+}
+
+fn writev(id: u32, cr3: u64, fd: u64, iov: u64, n: u64) -> u64 {
+    let mut total = 0u64;
+    let mut res = 0u64;
+    for k in 0..n.min(64) {
+        let Some(v) = get_bytes(cr3, iov + k * 16, 16) else { res = err(EFAULT); break };
+        let (base, len) = (u64::from_le_bytes(v[0..8].try_into().unwrap()), u64::from_le_bytes(v[8..16].try_into().unwrap()));
+        if len == 0 { continue; }
+        let r = fd_write(id, cr3, fd, base, len);
+        if (r as i64) < 0 { res = r; break; }
+        total += r;
+        if r < len { break; }
+    }
+    if res != 0 && total == 0 { res } else { total }
 }
 
 /// Lesen ab `off`, ohne die Dateiposition zu aendern (Datei oder memfd)
@@ -2876,6 +2916,8 @@ fn mmap(id: u32, cr3: u64, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, 
         if let Some(i) = shm { return mmap_shm(id, cr3, addr, len, prot, flags, i, off); }
     }
     if len == 0 { return err(EINVAL); }
+    // sofort nutzbar hoechstens 16 GiB am Stueck, reine Reservierungen (PROT_NONE) bis zum ganzen Adressraum
+    if len > if prot == 0 { memory::USER_SIZE } else { 16 << 30 } { return err(ENOMEM); }
     let len_p = (len + PAGE - 1) & !(PAGE - 1);
     // reine Reservierungen belegen erst beim Benutzen Speicher; Dateiinhalte sofort
     if flags & 0x20 == 0 && !enough_ram(len_p) { return err(ENOMEM); }
@@ -2886,7 +2928,7 @@ fn mmap(id: u32, cr3: u64, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, 
     let fixed = flags & 0x10 != 0;
     let anon = flags & 0x20 != 0;
     let start = if fixed {
-        if addr & (PAGE - 1) != 0 || addr < USER_BASE || addr + len_p > MMAP_END { return err(EINVAL); }
+        if addr & (PAGE - 1) != 0 || addr < USER_BASE || addr.checked_add(len_p).map_or(true, |e| e > MMAP_END) { return err(EINVAL); }
         free_remove(&mut s.free_ranges, addr, len_p);
         s.free_pending.retain(|&(a, l, _)| a + l <= addr || a >= addr + len_p);
         addr
@@ -3761,6 +3803,7 @@ fn ready_of_ex(id: u32, entries: &[(i32, u16)], fast: bool) -> Option<Vec<u16>> 
                 },
                 Kind::PipeW(i) => match pipes().get(i).and_then(|p| p.as_ref()) {
                     Some(p) if p.readers == 0 => R::Now(8),
+                    _ if pipe_full(i) => R::Now(0),
                     _ => R::Now(ev & 4),
                 },
                 _ => R::Now(ev & 5),
@@ -4108,6 +4151,21 @@ fn unix_of(id: u32, fd: u64) -> Option<usize> {
 fn unix_rx(u: usize) -> Option<usize> { unixs().get(u)?.as_ref()?.conn.map(|c| c.0) }
 fn unix_tx(u: usize) -> Option<usize> { unixs().get(u)?.as_ref()?.conn.map(|c| c.1) }
 
+/// Mehr liegt nie ungelesen in einer Pipe: sonst koennte ein Programm den Kernel-Speicher fuellen
+const PIPE_MAX: usize = 4 << 20;
+fn pipe_full(i: usize) -> bool { pipes().get(i).and_then(|p| p.as_ref()).map_or(false, |p| p.readers > 0 && p.buf.len() >= PIPE_MAX) }
+/// Ist die Schreibseite von fd voll? Some(soll nicht warten)
+fn tx_full(id: u32, fd: u64) -> Option<bool> {
+    let _g = proc::LOCK.lock();
+    let fl = st(id)?.fds.get(fd as usize)?.as_ref()?;
+    let (p, nb) = match fl.kind {
+        Kind::PipeW(i) => (i, fl.nonblock),
+        Kind::Unix(u) => (unix_tx(u)?, unixs().get(u)?.as_ref()?.nonblock),
+        _ => return None,
+    };
+    if pipe_full(p) { Some(nb) } else { None }
+}
+
 /// Letzte Referenz weg: Pipes freigeben, Namen austragen, wartende Verbindungen abweisen
 fn unix_unref(u: usize, wakes: &mut Vec<(u32, u64)>) {
     let Some(Some(x)) = unixs().get_mut(u) else { return };
@@ -4144,7 +4202,7 @@ fn unix_ready(u: usize, ev: u16) -> u16 {
         _ => {}
     }
     match pipes().get(tx).and_then(|p| p.as_ref()) {
-        Some(p) if p.readers > 0 => r |= ev & 4,
+        Some(p) if p.readers > 0 => if p.buf.len() < PIPE_MAX { r |= ev & 4 },
         _ => r |= 8,
     }
     r
@@ -4190,6 +4248,12 @@ fn unix_send(id: u32, u: usize, data: &[u8], send_fds: &[i32]) -> u64 {
     }
     let Some(Some(p)) = pipes().get_mut(tx) else { return err(32) };
     if p.readers == 0 { return err(32); }
+    if !p.room(data.len()) {
+        let mut wakes = Vec::new();
+        for fl in batch { close_file(&fl, &mut wakes); }
+        for (p, v) in wakes { sched::wake(p, v); }
+        return err(ENOMEM);
+    }
     if !batch.is_empty() { p.add_files(batch); }
     p.buf.extend(data.iter().copied());
     if let Some(m) = &mut p.msgs { if !data.is_empty() { m.push_back(data.len()); } }
@@ -4261,6 +4325,13 @@ fn unix_try_recv(id: u32, cr3: u64, u: usize, iov: &[(u64, u64)], msg: u64, flag
 
 /// fertigen Datei-Eintrag in die fd-Tabelle legen (unter proc::LOCK)
 fn add_fd_file(id: u32, fl: OpenFile) -> Option<usize> {
+    if fds_full(id) {
+        // die Datei nicht einfach vergessen: Pipes und Sockets zaehlen ihre Besitzer
+        let mut wakes = Vec::new();
+        close_file(&fl, &mut wakes);
+        for (p, v) in wakes { sched::wake(p, v); }
+        return None;
+    }
     let s = st(id)?;
     let fd = s.fds.iter().position(|e| e.is_none()).unwrap_or(s.fds.len());
     if fd == s.fds.len() { s.fds.push(None); }
@@ -4289,6 +4360,24 @@ fn cmsg_fds(cr3: u64, m: &[u8]) -> Vec<i32> {
         o += (cl + 7) & !7;
     }
     out
+}
+
+/// sendto/sendmsg auf einem Unix-Socket
+fn unix_send_call(id: u32, cr3: u64, nr: u64, u: usize, a1: u64, a2: u64) -> u64 {
+    let (data, fds) = if nr == 44 {
+        (get_bytes(cr3, a1, a2.min(16 << 20) as usize), Vec::new())
+    } else {
+        match get_bytes(cr3, a1, 56) {
+            Some(m) => {
+                let r = |o: usize| u64::from_le_bytes(m[o..o + 8].try_into().unwrap());
+                (read_iovs(cr3, r(16), r(24)).and_then(|v| gather(cr3, &v)), cmsg_fds(cr3, &m))
+            }
+            None => (None, Vec::new()),
+        }
+    };
+    let Some(data) = data else { return err(EFAULT) };
+    let _g = proc::LOCK.lock();
+    unix_send(id, u, &data, &fds)
 }
 
 fn unix_syscall(f: &mut Frame, id: u32, cr3: u64, nr: u64, u: usize, a: [u64; 6]) -> bool {
@@ -4353,21 +4442,7 @@ fn unix_syscall(f: &mut Frame, id: u32, cr3: u64, nr: u64, u: usize, a: [u64; 6]
             sched::block_current(f, TaskState::Blocked);
         }
         // sendto, sendmsg
-        44 | 46 => {
-            let (data, fds) = if nr == 44 {
-                (get_bytes(cr3, a1, a2.min(16 << 20) as usize), Vec::new())
-            } else {
-                match get_bytes(cr3, a1, 56) {
-                    Some(m) => {
-                        let r = |o: usize| u64::from_le_bytes(m[o..o + 8].try_into().unwrap());
-                        (read_iovs(cr3, r(16), r(24)).and_then(|v| gather(cr3, &v)), cmsg_fds(cr3, &m))
-                    }
-                    None => (None, Vec::new()),
-                }
-            };
-            let Some(data) = data else { f.rax = err(EFAULT); return true };
-            f.rax = { let _g = proc::LOCK.lock(); unix_send(id, u, &data, &fds) };
-        }
+        44 | 46 => f.rax = unix_send_call(id, cr3, nr, u, a1, a2),
         // recvfrom, recvmsg
         45 | 47 => {
             let (iov, msg, flags) = if nr == 45 {
@@ -4469,6 +4544,7 @@ fn shm_resize(i: usize, size: u64) -> u64 {
 
 /// Lesen/Schreiben ab pos (unter proc::LOCK)
 fn shm_rw(i: usize, pos: usize, data: Option<&[u8]>, out: Option<&mut [u8]>) -> Result<usize, i64> {
+    if pos > MAX_FILE { return if data.is_some() { Err(27) } else { Ok(0) }; }
     let Some(Some(m)) = shms().get_mut(i) else { return Err(EBADF) };
     if let Some(d) = data {
         let end = pos + d.len();
@@ -4503,12 +4579,13 @@ fn shm_release(i: usize, fd: bool) {
 
 fn mmap_shm(id: u32, cr3: u64, addr: u64, len: u64, prot: u64, flags: u64, i: usize, off: u64) -> u64 {
     if len == 0 || off % PAGE != 0 { return err(EINVAL); }
+    if len > 2 * MAX_FILE as u64 { return err(ENOMEM); }
     let len_p = (len + PAGE - 1) & !(PAGE - 1);
     let shared = flags & 1 != 0;
     let _g = proc::LOCK.lock();
     let Some(s) = st(id) else { return err(EBADF) };
     let start = if flags & 0x10 != 0 {
-        if addr & (PAGE - 1) != 0 { return err(EINVAL); }
+        if addr & (PAGE - 1) != 0 || addr < USER_BASE || addr.checked_add(len_p).map_or(true, |e| e > MMAP_END) { return err(EINVAL); }
         addr
     } else {
         if s.mmap_next + len_p > MMAP_END { return err(ENOMEM); }
@@ -4580,7 +4657,7 @@ pub fn k_write(tx: usize, data: &[u8]) -> bool {
     {
         let _g = proc::LOCK.lock();
         let Some(Some(p)) = pipes().get_mut(tx) else { return false };
-        if p.readers == 0 { return false; }
+        if p.readers == 0 || p.buf.len() > 4 * PIPE_MAX { return false; }
         p.buf.extend(data.iter().copied());
         p.serve();
     }

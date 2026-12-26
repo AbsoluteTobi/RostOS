@@ -164,6 +164,49 @@ fn alloc_exact(n: u64) -> Option<u64> {
     Some(p)
 }
 
+// =============================================================== Notvorrat
+//
+// Der Kernel darf nie ohne Speicher dastehen, nur weil ein Programm alles belegt hat (eine
+// fehlgeschlagene Anforderung im Kernel haelt den Rechner an). Darum liegen einige grosse,
+// zusammenhaengende Bloecke beiseite. Sie werden erst angebrochen, wenn sonst nichts mehr da ist,
+// und wieder aufgefuellt, sobald genug frei ist.
+
+const VAULT_ORDER: usize = 12; // 16 MiB
+const VAULT_MAX: usize = 16;
+static VAULT_LOCK: SpinLock = SpinLock::new();
+static mut VAULT: [u64; VAULT_MAX] = [0; VAULT_MAX];
+static VAULT_N: AtomicU64 = AtomicU64::new(0);
+/// Groesse der letzten Anforderung, die nicht erfuellt werden konnte (fuer die Absturzmeldung)
+pub static FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// Einen Block an die normale Verwaltung geben. false = Vorrat leer
+fn vault_open() -> bool {
+    let b = {
+        let _g = VAULT_LOCK.lock();
+        let n = VAULT_N.load(Ordering::Relaxed) as usize;
+        if n == 0 { return false; }
+        VAULT_N.store(n as u64 - 1, Ordering::Relaxed);
+        unsafe { (*addr_of!(VAULT))[n - 1] }
+    };
+    free_pages(b, VAULT_ORDER);
+    true
+}
+
+/// Vorrat auffuellen (1/32 des Speichers, 32 bis 256 MiB), solange danach noch genug frei ist
+pub fn vault_fill() {
+    if VAULT_LOCK.held_by_me() { return; }
+    let want = unsafe { ((USABLE / 32) >> (12 + VAULT_ORDER)).clamp(2, VAULT_MAX as u64) };
+    while VAULT_N.load(Ordering::Relaxed) < want {
+        if unsafe { (*addr_of!(BUDDY)).free } as u64 <= 4 << VAULT_ORDER { return; }
+        let Some(b) = alloc_pages(VAULT_ORDER) else { return };
+        let _g = VAULT_LOCK.lock();
+        let n = VAULT_N.load(Ordering::Relaxed) as usize;
+        if n >= VAULT_MAX { drop(_g); free_pages(b, VAULT_ORDER); return; }
+        unsafe { (*addr_of_mut!(VAULT))[n] = b; }
+        VAULT_N.store(n as u64 + 1, Ordering::Relaxed);
+    }
+}
+
 // =============================================================== Statistik
 
 pub static PAGE_TABLES: AtomicU64 = AtomicU64::new(0);
@@ -204,7 +247,8 @@ pub fn stats() -> Stats {
             usable_bytes: USABLE,
             ram_top: RAM_TOP,
             regions: REGIONS,
-            frames_total: b.total,
+            // der Notvorrat zaehlt nicht als belegt
+            frames_total: b.total - (VAULT_N.load(Ordering::Relaxed) << VAULT_ORDER),
             frames_free: b.free,
             mapped_top: MAPPED_TOP,
             page_tables: PAGE_TABLES.load(Ordering::Relaxed),
@@ -456,6 +500,14 @@ pub fn kernel_pml4() -> u64 {
     unsafe { PML4 }
 }
 
+/// Notvorrat (32 MiB) fuer den Kernel: Programme bekommen ihn nie. Geht der Speicher aus, endet das
+/// Programm, das zu viel will, und nicht RostOS.
+const KERNEL_KEEP: u64 = 8192;
+fn user_zero_page() -> Option<u64> {
+    if unsafe { (*addr_of!(BUDDY)).free } as u64 <= KERNEL_KEEP { return None; }
+    zero_page()
+}
+
 fn zero_page() -> Option<u64> {
     let p = alloc_pages(0)?;
     unsafe { crate::mem::memset(p as *mut u8, 0, PAGE as usize) };
@@ -480,7 +532,7 @@ pub fn new_address_space(frames: &mut Vec<u64>) -> Option<u64> {
 unsafe fn user_level(table: u64, idx: u64, frames: &mut Vec<u64>) -> Option<u64> {
     let e = (table as *mut u64).add(idx as usize);
     if *e & PRESENT == 0 {
-        let t = zero_page()?;
+        let t = user_zero_page()?;
         frames.push(t);
         *e = t | PRESENT | WRITABLE | USER_BIT;
     }
@@ -497,7 +549,7 @@ pub fn map_user_page(pml4: u64, va: u64, frames: &mut Vec<u64>) -> Option<u64> {
         let pt = user_level(pd, (va >> 21) & 511, frames)?;
         let e = (pt as *mut u64).add(((va >> 12) & 511) as usize);
         if *e & PRESENT != 0 { return Some(*e & ADDR_MASK); }
-        let page = zero_page()?;
+        let page = user_zero_page()?;
         frames.push(page);
         *e = page | PRESENT | WRITABLE | USER_BIT;
         Some(page)
@@ -571,7 +623,7 @@ pub fn materialize(pml4: u64, va: u64) -> Option<u64> {
     unsafe {
         if *e & PRESENT != 0 { return Some(*e & ADDR_MASK); } // ein anderer Kern war schneller
         if *e & LAZY_BIT == 0 { return None; }
-        let page = zero_page()?;
+        let page = user_zero_page()?;
         lazy_map().entry(pml4).or_default().insert(page);
         *e = page | PRESENT | WRITABLE | USER_BIT | (*e & NX_BIT);
         Some(page)
@@ -596,10 +648,10 @@ pub fn map_cache_page(pml4: u64, va: u64, phys: u64, nx: bool, frames: &mut Vec<
 
 /// Cache-Seiten im Bereich durch eigene, beschreibbare Kopien ersetzen
 pub fn cow_cache(pml4: u64, va: u64, len: u64) {
-    let mut page = va & !(PAGE - 1);
-    let end = va.saturating_add(len);
+    let (mut page, end) = user_span(va, len);
     while page < end {
-        if let Some(e) = user_pte_any(pml4, page) {
+        let Some(e) = user_pte_any(pml4, page) else { page = next_table(page); continue };
+        {
             unsafe {
                 if *e & PRESENT != 0 && *e & CACHE_BIT != 0 {
                     let _g = LAZY_LOCK.lock();
@@ -624,14 +676,20 @@ pub fn lazy_take(pml4: u64) -> Vec<u64> {
     lazy_map().remove(&pml4).map(|s| s.into_iter().collect()).unwrap_or_default()
 }
 
+/// Bereich auf den Adressraum eines Programms begrenzen. Laengen kommen ungeprueft vom Programm: ohne
+/// Grenze liefe eine Schleife darueber (bei gesperrten Interrupts) praktisch ewig, und der Rechner stuende.
+fn user_span(va: u64, len: u64) -> (u64, u64) {
+    let end = va.saturating_add(len).min(USER_BASE + USER_SIZE);
+    ((va & !(PAGE - 1)).max(USER_BASE), end)
+}
+
 /// Seitentabelle fehlt ganz: weiter zur naechsten (spart bei riesigen Bereichen viel Zeit)
 fn next_table(va: u64) -> u64 { (va | (2 * MIB - 1)) + 1 }
 
 /// madvise(DONTNEED): Inhalt wegwerfen, Bereich bleibt reserviert und liest sich wieder als Null
 pub fn discard_user(pml4: u64, va: u64, len: u64) {
     let now = crate::idt::ticks();
-    let mut page = va & !(PAGE - 1);
-    let end = va.saturating_add(len);
+    let (mut page, end) = user_span(va, len);
     let mut any = false;
     let _g = LAZY_LOCK.lock();
     let quar = unsafe { &mut *addr_of_mut!(QUARANTINE) };
@@ -659,8 +717,7 @@ pub fn discard_user(pml4: u64, va: u64, len: u64) {
 /// freigegeben; geteilte Seiten nur ausgetragen; fruehere feste Seiten bleiben bis zum Ende belegt.
 pub fn unmap_user(pml4: u64, va: u64, len: u64) {
     let now = crate::idt::ticks();
-    let mut page = va & !(PAGE - 1);
-    let end = va.saturating_add(len);
+    let (mut page, end) = user_span(va, len);
     let mut any = false;
     let _g = LAZY_LOCK.lock();
     let quar = unsafe { &mut *addr_of_mut!(QUARANTINE) };
@@ -740,7 +797,7 @@ pub fn map_user_shared(pml4: u64, va: u64, phys: u64, frames: &mut Vec<u64>) -> 
 }
 
 /// Neue, genullte Seite fuer geteilten Speicher (gehoert keinem Programm)
-pub fn shared_page() -> Option<u64> { zero_page() }
+pub fn shared_page() -> Option<u64> { user_zero_page() }
 
 /// Ausfuehrungsschutz (NX-Bit) vom Prozessor unterstuetzt und eingeschaltet?
 pub static NX_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -750,8 +807,7 @@ const NX_BIT: u64 = 1 << 63;
 /// Nur bereits eingeblendete Seiten; der TLB des aktuellen Kerns wird fuer sie geleert.
 pub fn set_user_nx(pml4: u64, va: u64, len: u64, nx: bool) {
     if !NX_ON.load(core::sync::atomic::Ordering::Relaxed) { return; }
-    let mut page = va & !(PAGE - 1);
-    let end = va.saturating_add(len);
+    let (mut page, end) = user_span(va, len);
     while page < end {
         if user_pte_any(pml4, page).is_none() { page = next_table(page); continue; }
         if let Some(e) = user_pte_any(pml4, page).filter(|&e| unsafe { *e & (PRESENT | LAZY_BIT) != 0 }) {
@@ -811,10 +867,12 @@ pub fn user_page_phys(pml4: u64, va: u64) -> Option<u64> {
 /// Ist [va, va+len) komplett im Programm eingeblendet?
 pub fn user_range_mapped(pml4: u64, va: u64, len: u64) -> bool {
     let Some(end) = va.checked_add(len) else { return false };
+    if len != 0 && (va < USER_BASE || end > USER_BASE + USER_SIZE) { return false; }
     if len == 0 { return va >= USER_BASE && va <= USER_BASE + USER_SIZE; }
     let mut p = va & !(PAGE - 1);
     while p < end {
-        if user_page_phys(pml4, p).is_none() { return false; }
+        // reserviert genuegt: angelegt wird erst, was wirklich beschrieben wird
+        if !user_reserved(pml4, p) { return false; }
         p += PAGE;
     }
     true
@@ -1056,17 +1114,19 @@ unsafe impl GlobalAlloc for KernelAllocator {
         let size = layout.size().max(layout.align()).max(16);
         ALLOCS.fetch_add(1, Ordering::Relaxed);
         if let Some(ci) = class_index(size) {
-            let _g = SLAB_LOCK.lock();
-            slab_alloc(ci)
+            loop {
+                let p = { let _g = SLAB_LOCK.lock(); slab_alloc(ci) };
+                if !p.is_null() || !vault_open() { if p.is_null() { FAILED.store(size as u64, Ordering::Relaxed); } return p; }
+            }
         } else {
             let n = (size as u64).div_ceil(PAGE);
-            match alloc_exact(n) {
+            match alloc_exact(n).or_else(|| { while vault_open() { if let Some(p) = alloc_exact(n) { return Some(p); } } None }) {
                 Some(p) => {
                     LARGE_PAGES.fetch_add(n, Ordering::Relaxed);
                     LARGE_BYTES_USED.fetch_add(layout.size() as u64, Ordering::Relaxed);
                     p as *mut u8
                 }
-                None => null_mut(),
+                None => { FAILED.store(size as u64, Ordering::Relaxed); null_mut() }
             }
         }
     }
