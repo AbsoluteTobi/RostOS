@@ -100,7 +100,7 @@ Benoetigt: Rust (stable reicht), `nasm`, `binutils`, `gnu-efi`, `mtools`, `dosfs
 
 ```bash
 sudo apt install nasm binutils gnu-efi mtools dosfstools fdisk qemu-system-x86 ovmf \
-  zstd unzip bzip2 mawk fonts-liberation fonts-dejavu-core
+  zstd unzip bzip2 mawk ca-certificates fonts-liberation fonts-dejavu-core
 ./build.sh       # erzeugt build/rostos.img (startet per BIOS UND UEFI)
 ./run.sh         # QEMU mit klassischem BIOS
 ./run-uefi.sh    # QEMU mit UEFI-Firmware

@@ -82,6 +82,10 @@ XKB=$(find /usr/share/X11/xkb -type f ! -path '*/compiled/*' | while read f; do 
 XKB="$XKB $(for f in /usr/share/X11/locale/locale.alias /usr/share/X11/locale/locale.dir /usr/share/X11/locale/compose.dir $(find /usr/share/X11/locale/C /usr/share/X11/locale/en_US.UTF-8 /usr/lib/locale/C.utf8 -type f); do printf ' %s=%s' "$f" "$f"; done)"
 # Liberation (OFL): gleiche Masse wie Arial/Times/Courier - ohne sie sehen Webseiten verschoben aus
 SCHRIFT=$(for f in /usr/share/fonts/truetype/liberation/Liberation{Sans,Serif,Mono}-*.ttf /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf; do printf ' %s=/usr/share/fonts/%s' "$f" "$(basename $f)"; done)
+# Nur die Stammzertifikate von Mozilla. NICHT /etc/ssl/certs/ca-certificates.crt vom Baurechner:
+# darin stecken auch lokal installierte (Firmen-Proxy, Build-Umgebung), die Verbindungen mitlesen koennten
+for c in /usr/share/ca-certificates/mozilla/*.crt; do cat "$c"; echo; done > build/ca-certificates.crt
+[ "$(grep -c BEGIN build/ca-certificates.crt)" -gt 80 ] || { echo "Stammzertifikate fehlen (Paket ca-certificates)"; exit 1; }
 python3 tools/mkpaket.py build/paket.bin \
   build/linux/linux-hallo=/bin/linux-hallo \
   build/linux/threads=/bin/threads \
@@ -107,7 +111,7 @@ python3 tools/mkpaket.py build/paket.bin \
   /usr/bin/dash=/bin/sh \
   /usr/bin/mawk=/bin/awk \
   $L/ld-linux-x86-64.so.2=/lib64/ld-linux-x86-64.so.2 \
-  $(readlink -f /etc/ssl/certs/ca-certificates.crt)=/etc/ssl/certs/ca-certificates.crt \
+  build/ca-certificates.crt=/etc/ssl/certs/ca-certificates.crt \
   linux-apps/data/fonts.conf=/etc/fonts/fonts.conf \
   linux-apps/data/keymap-de.xkb=/usr/share/rostos/keymap-de.xkb \
   /usr/bin/xkbcomp=/usr/bin/xkbcomp \
