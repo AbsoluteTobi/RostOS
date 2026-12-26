@@ -66,6 +66,7 @@ gcc -O2 -s -w -o build/linux/sigtest linux-apps/sigtest.c
 gcc -O2 -s -w -o build/linux/fdtest linux-apps/fdtest.c
 gcc -O2 -s -w -o build/linux/ofentest linux-apps/ofentest.c
 gcc -O2 -s -o build/linux/kaefig linux-apps/kaefig.c
+gcc -O2 -s -w -o build/linux/chaostest linux-apps/chaostest.c
 gcc -O2 -s -w -o build/linux/kaefigtest linux-apps/kaefigtest.c
 L=/lib/x86_64-linux-gnu
 # Linux-Werkzeuge aus dem Build-System (Ubuntu): Bash + GNU Coreutils (GPL) und ihre Bibliotheken
@@ -105,6 +106,7 @@ python3 tools/mkpaket.py build/paket.bin \
   build/linux/fdtest=/bin/fdtest \
   build/linux/ofentest=/bin/ofentest \
   build/linux/kaefig=/bin/kaefig \
+  build/linux/chaostest=/bin/chaostest \
   build/linux/kaefigtest=/bin/kaefigtest \
   linux-apps/willkommen.sh=/bin/willkommen \
   linux-apps/x11.sh=/bin/x11 \

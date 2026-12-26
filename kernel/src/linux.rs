@@ -3089,6 +3089,16 @@ fn cage_enter(id: u32, text: &str) -> u64 {
 /// Verbietet der Kaefig diesen Dateizugriff? Ergebnis = Fehlernummer
 fn cage_denies(pid: u32, op: &Op) -> Option<u64> {
     let c = cage_of(pid)?;
+    let r = cage_rule(&c, op)?;
+    if NTRACE { match op {
+        Op::Open { path, .. } | Op::Stat { path, .. } | Op::Statx { path, .. } | Op::Chdir(path) | Op::Mkdir(path) | Op::Unlink(path) | Op::Exec { path, .. } => dbg(&format!("KAEFIG {} {}\n", path, r as i64)),
+        Op::Link(a, b) | Op::Rename { from: a, to: b, .. } => dbg(&format!("KAEFIG {} -> {} {}\n", a, b, r as i64)),
+        _ => {}
+    } }
+    Some(r)
+}
+
+fn cage_rule(c: &Cage, op: &Op) -> Option<u64> {
     // unsichtbar -> "gibt es nicht", sichtbar, aber geschuetzt -> "kein Recht"
     let see = |p: &str| if c.sees(p) { None } else { Some(err(ENOENT)) };
     let change = |p: &str| if c.writes(p) { None } else if c.sees(p) { Some(err(13)) } else { Some(err(ENOENT)) };

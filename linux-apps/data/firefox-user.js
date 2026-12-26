@@ -20,3 +20,12 @@ user_pref("browser.download.dir", "/home/Downloads");
 user_pref("browser.download.folderList", 2);
 // Webseiten auf Deutsch anfordern
 user_pref("intl.accept_languages", "de-DE, de, en-US, en");
+// nach einem Absturz normal starten statt nach dem abgesicherten Modus zu fragen
+user_pref("toolkit.startup.max_resumed_crashes", -1);
+// Sicherheit: nur verschluesselte Seiten (sonst warnt Firefox),
+// PDF im geschuetzten Betrachter, lokale Geraete vor Webseiten schuetzen
+user_pref("dom.security.https_only_mode", true);
+user_pref("browser.download.open_pdf_attachments_inline", true);
+user_pref("security.fileuri.strict_origin_policy", true);
+user_pref("network.lna.blocking", true);
+user_pref("privacy.trackingprotection.enabled", true);
