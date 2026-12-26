@@ -55,7 +55,7 @@ static EPOCH_AT_BOOT: AtomicU64 = AtomicU64::new(0);
 // ------------------------------------------------------------------ Zustand
 
 #[derive(Clone, PartialEq)]
-pub enum Kind { Stdin, Stdout, Stderr, File, Dir, PipeR(usize), PipeW(usize), Null, Sock(usize), Unix(usize), Shm(usize), Epoll(usize), Timer(usize), Event(usize), PtyM(usize), PtyS(usize) }
+pub enum Kind { Stdin, Stdout, Stderr, File, Dir, PipeR(usize), PipeW(usize), Null, /** /dev/zero */ Zero, /** /dev/urandom */ Random, Sock(usize), Unix(usize), Shm(usize), Epoll(usize), Timer(usize), Event(usize), PtyM(usize), PtyS(usize) }
 
 /// Pipe zwischen zwei Prozessen (Zugriff nur unter proc::LOCK)
 struct Pipe {
@@ -150,6 +150,47 @@ pub struct InodeData {
     dirty: bool,
     /// geloescht oder ersetzt: nicht mehr sichern
     gone: bool,
+    /// Sperren von Programmen (fcntl, flock)
+    locks: Vec<FileLock>,
+}
+
+/// Beratende Sperre auf einem Bereich [start, end). kind: 0 = fcntl (gehoert dem Prozess),
+/// 1 = fcntl OFD, 2 = flock (gehoeren der geoeffneten Datei; owner = Adresse ihrer Beschreibung)
+struct FileLock { kind: u8, owner: u64, start: u64, end: u64, write: bool }
+
+impl FileLock {
+    fn stands(&self) -> bool { self.kind != 0 || proc::find(self.owner as u32).map_or(false, |p| p.done.is_none()) }
+}
+
+/// Wer haelt eine Sperre, die der gewuenschten im Weg steht? (unter proc::LOCK)
+fn lock_conflict<'a>(d: &'a mut InodeData, w: &FileLock) -> Option<&'a FileLock> {
+    d.locks.retain(|l| l.stands());
+    // flock und fcntl wissen nichts voneinander
+    d.locks.iter().find(|l| (l.kind == 2) == (w.kind == 2) && (l.kind, l.owner) != (w.kind, w.owner) && (l.write || w.write) && l.start < w.end && w.start < l.end)
+}
+
+/// Eigene Sperren im Bereich ersetzen (on) oder aufheben
+fn lock_put(d: &mut InodeData, w: FileLock, on: bool) {
+    let mut keep = Vec::new();
+    for l in core::mem::take(&mut d.locks) {
+        if (l.kind, l.owner) != (w.kind, w.owner) || l.end <= w.start || l.start >= w.end { keep.push(l); continue; }
+        if l.start < w.start { keep.push(FileLock { end: w.start, ..l }); }
+        if l.end > w.end { keep.push(FileLock { start: w.end, ..l }); }
+    }
+    if on { keep.push(w); }
+    d.locks = keep;
+}
+
+/// Sperre setzen/aufheben. what: 0 = lesen, 1 = schreiben, 2 = aufheben. None = belegt
+fn lock_try(id: u32, fd: u64, kind: u8, range: (u64, u64), what: u16) -> Option<u64> {
+    let _g = proc::LOCK.lock();
+    let me = tgid(id) as u64;
+    let Some(fl) = st(id).and_then(|s| s.fds.get_mut(fd as usize)).and_then(|e| e.as_mut()) else { return Some(err(EBADF)) };
+    let owner = if kind == 0 { me } else { Arc::as_ptr(&fl.desc.0) as *const u8 as u64 };
+    let w = FileLock { kind, owner, start: range.0, end: range.1, write: what == 1 };
+    if what != 2 && lock_conflict(fl, &w).is_some() { return None; }
+    lock_put(fl, w, what != 2);
+    Some(0)
 }
 
 impl core::ops::Deref for DescData {
@@ -174,7 +215,7 @@ fn open_size(path: &str) -> Option<u64> { let _g = proc::LOCK.lock(); inode_of(p
 struct Desc(Arc<core::cell::UnsafeCell<DescData>>);
 
 impl Desc {
-    fn new(data: Arc<Vec<u8>>, dirty: bool) -> Desc { Desc(Arc::new(core::cell::UnsafeCell::new(DescData { ino: Arc::new(Inode(core::cell::UnsafeCell::new(InodeData { name: String::new(), data, dirty, gone: false }))), pos: 0, nonblock: false }))) }
+    fn new(data: Arc<Vec<u8>>, dirty: bool) -> Desc { Desc(Arc::new(core::cell::UnsafeCell::new(DescData { ino: Arc::new(Inode(core::cell::UnsafeCell::new(InodeData { name: String::new(), data, dirty, gone: false, locks: Vec::new() }))), pos: 0, nonblock: false }))) }
     fn of(ino: Arc<Inode>) -> Desc { Desc(Arc::new(core::cell::UnsafeCell::new(DescData { ino, pos: 0, nonblock: false }))) }
 }
 impl core::ops::Deref for OpenFile {
@@ -296,6 +337,11 @@ fn dup_file(fl: &OpenFile) -> OpenFile {
 
 /// Datei-Eintrag schliessen; liefert Prozesse, die geweckt werden muessen
 fn close_file(fl: &OpenFile, wakes: &mut Vec<(u32, u64)>) {
+    // letzte Kopie dieser geoeffneten Datei: ihre Sperren fallen weg
+    if !fl.locks.is_empty() && Arc::strong_count(&fl.desc.0) == 1 {
+        let o = Arc::as_ptr(&fl.desc.0) as *const u8 as u64;
+        inode_mut(&fl.ino).locks.retain(|l| l.kind == 0 || l.owner != o);
+    }
     match fl.kind {
         Kind::PipeR(i) => if let Some(Some(p)) = pipes().get_mut(i) {
             p.readers = p.readers.saturating_sub(1);
@@ -857,7 +903,7 @@ fn temp_mask(id: u32, cr3: u64, ptr: u64) -> bool {
 /// Diese Aufrufe laufen nach einem Handler mit SA_RESTART von selbst weiter (sonst EINTR)
 fn restartable(nr: u64, f: &Frame) -> bool {
     match nr {
-        0 | 1 | 19 | 20 | 43 | 44 | 45 | 46 | 47 | 61 | 247 | 288 => true,
+        0 | 1 | 19 | 20 | 43 | 44 | 45 | 46 | 47 | 61 | 72 | 73 | 247 | 288 => true,
         202 => f.r10 == 0, // futex ohne Zeitlimit
         _ => false,
     }
@@ -1055,12 +1101,19 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
                 f.rax = add_fd_file(id, c).map_or(err(24), |fd| fd as u64);
                 return;
             }
-            if path == "/dev/null" || path == "/dev/tty" {
+            let dev = match path.as_str() {
+                "/dev/null" => Some(Kind::Null),
+                "/dev/tty" => Some(Kind::Stderr),
+                "/dev/zero" => Some(Kind::Zero),
+                "/dev/urandom" | "/dev/random" => Some(Kind::Random),
+                _ => None,
+            };
+            if let Some(kind) = dev {
                 let _g = proc::LOCK.lock();
                 let Some(s) = st(id) else { f.rax = err(EBADF); return };
                 let fd = s.fds.iter().position(|e| e.is_none()).unwrap_or(s.fds.len());
                 if fd == s.fds.len() { s.fds.push(None); }
-                s.fds[fd] = Some(OpenFile::std(if path == "/dev/null" { Kind::Null } else { Kind::Stderr }));
+                s.fds[fd] = Some(OpenFile::std(kind));
                 f.rax = fd as u64;
                 return;
             }
@@ -1073,7 +1126,13 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
                 let _g = proc::LOCK.lock();
                 if let Some(s) = st(id) { epoll_forget(s, a0 as usize); }
                 match st(id).and_then(|s| s.fds.get_mut(a0 as usize)).and_then(|e| e.take()) {
-                    Some(mut fl) => { close_file(&fl, &mut wakes); fl.unsaved() }
+                    Some(mut fl) => {
+                        // POSIX: schliesst ein Prozess eine Datei, sind alle seine fcntl-Sperren darauf weg
+                        let me = tgid(id) as u64;
+                        fl.locks.retain(|l| l.kind != 0 || l.owner != me);
+                        close_file(&fl, &mut wakes);
+                        fl.unsaved()
+                    }
                     None => { f.rax = err(EBADF); return; }
                 }
             };
@@ -1406,6 +1465,16 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
             let path = if p == "/proc/self/exe" { exe_of(id) } else { resolve(&cwd_of(id), &p) };
             request(f, id, cr3, Op::Exec { path, argv, envp });
         }
+        // waitid(Art, Nummer, siginfo, Optionen): nur beendete Kinder (WEXITED)
+        247 => {
+            let pid = match a0 { 0 => -1, 1 => a1 as i32 as i64, _ => { f.rax = err(EINVAL); return; } };
+            if a3 & 4 == 0 { f.rax = err(EINVAL); return; }
+            let (keep, nohang) = (a3 & 0x100_0000 != 0, a3 & 1 != 0);
+            if let Some(r) = waitid_try(id, cr3, pid, a2, keep, nohang) { f.rax = r; return; }
+            start_netd();
+            add_check(id, Box::new(move || if alive(id, cr3) { waitid_try(id, cr3, pid, a2, keep, false) } else { Some(0) }));
+            sched::block_current(f, TaskState::Blocked);
+        }
         // wait4
         61 => wait4(f, id, cr3, a0 as i32 as i64, a1, a2),
         // poll, ppoll
@@ -1509,6 +1578,47 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
             f.rax = if put(cr3, a0, &b) { 0 } else { err(EFAULT) };
         }
         // fcntl
+        // fcntl-Sperren: F_GETLK, F_SETLK, F_SETLKW und dasselbe je geoeffneter Datei (OFD)
+        72 if matches!(a1, 5..=7 | 36..=38) => {
+            let (kind, cmd) = if a1 >= 36 { (1, a1 - 31) } else { (0, a1) };
+            let Some(mut b) = get_bytes(cr3, a2, 32) else { f.rax = err(EFAULT); return };
+            let what = u16::from_le_bytes([b[0], b[1]]);
+            let num = |o: usize| i64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+            let (off, len) = (num(8), num(16));
+            let base = {
+                let _g = proc::LOCK.lock();
+                let Some(fl) = st(id).and_then(|s| s.fds.get(a0 as usize)).and_then(|e| e.as_ref()) else { f.rax = err(EBADF); return };
+                match u16::from_le_bytes([b[2], b[3]]) { 0 => 0, 1 => fl.pos as i64, 2 => fl.data.len() as i64, _ => -1 }
+            };
+            let from = base.saturating_add(off);
+            let (from, to) = if len < 0 { (from.saturating_add(len), from) } else { (from, if len == 0 { i64::MAX } else { from.saturating_add(len) }) };
+            if base < 0 || from < 0 || what > 2 { f.rax = err(EINVAL); return; }
+            let range = (from as u64, to as u64);
+            if cmd == 5 {
+                let _g = proc::LOCK.lock();
+                let me = tgid(id) as u64;
+                let Some(fl) = st(id).and_then(|s| s.fds.get_mut(a0 as usize)).and_then(|e| e.as_mut()) else { f.rax = err(EBADF); return };
+                let owner = if kind == 0 { me } else { Arc::as_ptr(&fl.desc.0) as *const u8 as u64 };
+                match lock_conflict(fl, &FileLock { kind, owner, start: range.0, end: range.1, write: what == 1 }) {
+                    None => b[0..2].copy_from_slice(&2u16.to_le_bytes()), // F_UNLCK: frei
+                    Some(l) => {
+                        b[0..2].copy_from_slice(&(l.write as u16).to_le_bytes());
+                        b[2..4].copy_from_slice(&0u16.to_le_bytes());
+                        b[8..16].copy_from_slice(&l.start.to_le_bytes());
+                        b[16..24].copy_from_slice(&(if l.end == i64::MAX as u64 { 0 } else { l.end - l.start }).to_le_bytes());
+                        b[24..28].copy_from_slice(&(if l.kind == 0 { l.owner as i32 } else { -1 }).to_le_bytes());
+                    }
+                }
+                f.rax = if put(cr3, a2, &b) { 0 } else { err(EFAULT) };
+                return;
+            }
+            lock_wait(f, id, cr3, a0, kind, range, what, cmd == 7);
+        }
+        // flock
+        73 => {
+            let what = match a1 & 0xB { 1 => 0, 2 => 1, 8 => 2, _ => { f.rax = err(EINVAL); return; } };
+            lock_wait(f, id, cr3, a0, 2, (0, i64::MAX as u64), what, a1 & 4 == 0);
+        }
         72 => f.rax = match a1 {
             0 | 1030 => { // F_DUPFD: freie Nummer ab a2
                 let _g = proc::LOCK.lock();
@@ -1873,8 +1983,8 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
         141 | 142 | 144 | 145 | 203 | 251 | 252 => f.rax = 0,
         143 => f.rax = if put(cr3, a1, &0u32.to_le_bytes()) { 0 } else { err(EFAULT) },
         146 | 147 => f.rax = match (a0, nr) { (1 | 2, 146) => 99, (1 | 2, _) => 1, _ => 0 },
-        // flock (nur beratend), readahead (Hinweis)
-        73 | 187 => f.rax = 0,
+        // readahead (Hinweis)
+        187 => f.rax = 0,
         // symlink, symlinkat: RostFS kennt keine; unshare: keine Namensraeume
         88 | 266 | 272 => f.rax = err(1),
         // seccomp
@@ -2048,7 +2158,7 @@ fn fd_write(id: u32, cr3: u64, fd: u64, buf: u64, len: u64) -> u64 {
         let kind = match s.fds.get(fd as usize).and_then(|e| e.as_ref()) { Some(fl) => fl.kind.clone(), None => return err(EBADF) };
         match kind {
             Kind::Stdout | Kind::Stderr | Kind::Stdin => { push_out(id, &String::from_utf8_lossy(&data)); len }
-            Kind::Null => len,
+            Kind::Null | Kind::Zero | Kind::Random => len,
             Kind::Sock(_) | Kind::Epoll(_) | Kind::Timer(_) => err(EINVAL),
             Kind::PtyM(i) | Kind::PtyS(i) => {
                 pty_write(i, matches!(kind, Kind::PtyM(_)), &data)
@@ -2175,6 +2285,12 @@ fn fd_read(id: u32, cr3: u64, fd: u64, buf: u64, len: u64) -> Option<u64> {
             None
         }
         Kind::Null => Some(0),
+        Kind::Zero | Kind::Random => {
+            // stueckweise: die Sperre soll nicht lange gehalten werden
+            let mut v = vec![0u8; (len as usize).min(64 << 10)];
+            if matches!(kind, Kind::Random) { crate::libc_shim::fill_random(&mut v); }
+            Some(if put(cr3, buf, &v) { v.len() as u64 } else { err(EFAULT) })
+        }
         Kind::Sock(_) | Kind::Epoll(_) | Kind::Timer(_) | Kind::Event(_) => Some(err(EINVAL)),
         Kind::PtyM(i) | Kind::PtyS(i) => {
             let master = matches!(kind, Kind::PtyM(_));
@@ -2248,7 +2364,7 @@ fn fstat(id: u32, cr3: u64, fd: u64, buf: u64) -> u64 {
         match s.fds.get(fd as usize).and_then(|e| e.as_ref()) {
             None => return err(EBADF),
             Some(fl) => match fl.kind {
-                Kind::Stdin | Kind::Stdout | Kind::Stderr | Kind::Null => stat_bytes(0, false, true, 3 + fd),
+                Kind::Stdin | Kind::Stdout | Kind::Stderr | Kind::Null | Kind::Zero | Kind::Random => stat_bytes(0, false, true, 3 + fd),
                 Kind::PipeR(_) | Kind::PipeW(_) => { let mut b = stat_bytes(0, false, false, 100 + fd); b[24..28].copy_from_slice(&0o010600u32.to_le_bytes()); b }
                 Kind::PtyM(_) | Kind::PtyS(_) => stat_bytes(0, false, true, 400 + fd),
                 Kind::Shm(i) => stat_bytes(shms().get(i).and_then(|m| m.as_ref()).map_or(0, |m| m.size as u64), false, false, 300 + fd),
@@ -2564,6 +2680,35 @@ fn fork(f: &mut Frame, id: u32, cr3: u64, flags: u64, newsp: u64, ptid: u64, cti
         drop(_g);
         sched::block_armed(f, TaskState::Blocked);
     }
+}
+
+/// Sperre holen, notfalls warten
+fn lock_wait(f: &mut Frame, id: u32, cr3: u64, fd: u64, kind: u8, range: (u64, u64), what: u16, wait: bool) {
+    if let Some(r) = lock_try(id, fd, kind, range, what) { f.rax = r; return; }
+    if !wait { f.rax = err(EAGAIN); return; }
+    start_netd();
+    add_check(id, Box::new(move || if alive(id, cr3) { lock_try(id, fd, kind, range, what) } else { Some(0) }));
+    sched::block_current(f, TaskState::Blocked);
+}
+
+/// Beendetes Kind fuer waitid abholen. None = noch keins
+fn waitid_try(id: u32, cr3: u64, pid: i64, info: u64, keep: bool, nohang: bool) -> Option<u64> {
+    let _g = proc::LOCK.lock();
+    let Some(s) = st(id) else { return Some(err(10)) };
+    let want = |c: u32| pid <= 0 || pid == c as i64;
+    let mut b = [0u8; 128];
+    if let Some(k) = s.exited.iter().position(|(c, _)| want(*c)) {
+        let (c, stv) = s.exited[k];
+        if !keep { s.exited.remove(k); }
+        let sig = stv & 0x7f;
+        let (code, val) = if sig == 0 { (1, stv >> 8 & 0xff) } else { (if stv & 0x80 != 0 { 3 } else { 2 }, sig) };
+        b[0..4].copy_from_slice(&17u32.to_le_bytes()); // SIGCHLD
+        b[8..12].copy_from_slice(&(code as i32).to_le_bytes());
+        b[16..20].copy_from_slice(&c.to_le_bytes());
+        b[24..28].copy_from_slice(&(val as i32).to_le_bytes());
+    } else if !s.children.iter().any(|&c| want(c)) { return Some(err(10)); } // ECHILD
+    else if !nohang { return None; }
+    Some(if info == 0 || put(cr3, info, &b) { 0 } else { err(EFAULT) })
 }
 
 fn wait4(f: &mut Frame, id: u32, cr3: u64, pid: i64, status: u64, options: u64) {
@@ -2941,7 +3086,7 @@ fn serve(pid: u32, cr3: u64, op: Op) -> u64 {
                         let data = if exists && !trunc {
                             match crate::fs::read_shared(&path) { Ok(d) => d, Err(e) if e.starts_with("Zu wenig") => return err(ENOMEM), Err(_) => return err(ENOENT) }
                         } else { Arc::new(Vec::new()) };
-                        let i = Arc::new(Inode(core::cell::UnsafeCell::new(InodeData { name: path.clone(), data, dirty: false, gone: false })));
+                        let i = Arc::new(Inode(core::cell::UnsafeCell::new(InodeData { name: path.clone(), data, dirty: false, gone: false, locks: Vec::new() })));
                         let _g = proc::LOCK.lock();
                         let t = inodes();
                         if t.len() > 256 { t.retain(|_, w| w.strong_count() > 0); }

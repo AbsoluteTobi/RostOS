@@ -1,6 +1,8 @@
 // Prueft, was grosse Programme (Browser, Datenbanken) von Dateien, Speicher und Prozessen erwarten
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sys/file.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <spawn.h>
@@ -118,6 +120,29 @@ int main(void) {
     n2 = rename("/tmp/oe", "/tmp/oe/x"); n3 = errno; mkdir("/tmp/of", 0755); u = open("/tmp/of/x", O_CREAT | O_RDWR, 0644); close(u); n4 = rename("/tmp/oe", "/tmp/of"); n5 = errno;
     pruefe(n1 == 0 && !strcmp(b, "Neu") && access("/tmp/od", F_OK) != 0 && n2 == -1 && n3 == EINVAL && n4 == -1 && n5 == ENOTEMPTY, "Ordner mit offener Datei umbenennen");
     close(od); unlink("/tmp/oe/ziel"); unlink("/tmp/of/x"); rmdir("/tmp/oe"); rmdir("/tmp/of"); unlink(F "a");
+
+    // Dateisperren (SQLite) zwischen Prozessen, waitid
+    u = open(F "s", O_CREAT | O_RDWR | O_TRUNC, 0644); write(u, "0123456789", 10); struct flock l1 = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 2, .l_len = 4 }, l2;
+    l2 = l1; n1 = fcntl(u, F_GETLK, &l2); n2 = l2.l_type; n3 = fcntl(u, F_SETLK, &l1); int bereit[2]; pipe(bereit); int vater = getpid();
+    pid_t kd = fork();
+    if (!kd) {
+        int v = open(F "s", O_RDWR), g = 0; struct flock k = { .l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
+        g |= fcntl(v, F_GETLK, &k) != 0 || k.l_type != F_WRLCK || k.l_start != 2 || k.l_len != 4 || k.l_pid != vater;
+        k = (struct flock){ .l_type = F_WRLCK, .l_start = 2, .l_len = 1 }; g |= (fcntl(v, F_SETLK, &k) != -1 || errno != EAGAIN) << 1;
+        k = (struct flock){ .l_type = F_WRLCK, .l_start = 6, .l_len = 2 }; g |= (fcntl(v, F_SETLK, &k) != 0) << 2;
+        g |= (flock(v, LOCK_EX | LOCK_NB) != 0) << 3; // unabhaengig von fcntl
+        write(bereit[1], "x", 1); k = (struct flock){ .l_type = F_WRLCK, .l_start = 2, .l_len = 1 }; g |= (fcntl(v, F_SETLKW, &k) != 0) << 4;
+        _exit(g);
+    }
+    read(bereit[0], b, 1); n4 = flock(u, LOCK_EX | LOCK_NB); n5 = errno; usleep(20000); siginfo_t si; memset(&si, 0, sizeof si);
+    n6 = waitid(P_PID, kd, &si, WEXITED | WNOHANG); int leer = si.si_pid; l1.l_type = F_UNLCK; fcntl(u, F_SETLK, &l1);
+    int w1 = waitid(P_PID, kd, &si, WEXITED | WNOWAIT), c1 = si.si_status, w2 = waitid(P_ALL, 0, &si, WEXITED), w3 = waitid(P_PID, kd, 0, WEXITED), e3 = errno;
+    pruefe(n1 == 0 && n2 == F_UNLCK && n3 == 0 && n4 == -1 && n5 == EWOULDBLOCK && c1 == 0 && flock(u, LOCK_EX | LOCK_NB) == 0, "Dateisperren zwischen Prozessen");
+    pruefe(n6 == 0 && leer == 0 && w1 == 0 && w2 == 0 && si.si_pid == kd && si.si_code == CLD_EXITED && w3 == -1 && e3 == ECHILD, "waitid");
+    close(u); unlink(F "s");
+    u = open("/dev/urandom", O_RDONLY); char z1[32] = {0}, z2[32] = {0}; n1 = read(u, z1, 32); n2 = read(u, z2, 32); close(u);
+    u = open("/dev/zero", O_RDONLY); char z3[32]; memset(z3, 1, 32); n3 = read(u, z3, 32); close(u); static char nul[32];
+    pruefe(n1 == 32 && n2 == 32 && memcmp(z1, z2, 32) && memcmp(z1, nul, 32) && n3 == 32 && !memcmp(z3, nul, 32), "/dev/urandom und /dev/zero");
     puts(fehler ? "FEHLER gefunden" : "Alles in Ordnung");
     return fehler != 0;
 }
