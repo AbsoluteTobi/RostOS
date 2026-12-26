@@ -284,8 +284,9 @@ pub struct State {
     cpu_exit: u64,
     child_cpu: u64,
     thread_cpu: u64,
-    /// eingeblendeter geteilter Speicher (memfd), je Einblendung ein Eintrag
-    shm_maps: Vec<usize>,
+    /// eingeblendeter geteilter Speicher (memfd), je zusammenhaengendem Bereich ein
+    /// Eintrag (Objekt, Anfang, Ende)
+    shm_maps: Vec<(usize, u64, u64)>,
     /// riesige Reservierungen ohne Zugriffsrecht (Start, Laenge): Seiten entstehen erst bei mprotect
     big: Vec<(u64, u64)>,
     /// Kaefig: gilt auch fuer alle Kinder und laesst sich nie wieder ablegen
@@ -295,7 +296,7 @@ pub struct State {
 impl Drop for State {
     fn drop(&mut self) {
         // Einblendungen geteilten Speichers loesen (Aufruf unter proc::LOCK beim Freigeben)
-        for &i in &self.shm_maps { shm_release(i, false); }
+        for &(i, _, _) in &self.shm_maps { shm_release(i, false); }
     }
 }
 
@@ -444,17 +445,22 @@ fn load_elf(cr3: u64, frames: &mut Vec<u64>, elf: &[u8], bias: u64, limit: u64) 
     let phnum = rd16(elf, 56).ok_or("ELF kaputt")? as usize;
     let mut top = 0u64;
     let mut phdr_addr = 0u64;
-    let mut segs: Vec<(u64, u64, bool)> = Vec::new();
+    let mut segs: Vec<(u64, u64, u64)> = Vec::new(); // Seitenbereich und Rechte wie bei mprotect
+    let mut total = 0u64;
+    if phnum > 512 { return Err("ELF kaputt"); }
     for i in 0..phnum {
         let ph = phoff + i * phent;
         let ty = rd32(elf, ph).unwrap_or(0);
-        if ty == 6 { phdr_addr = bias + rd64(elf, ph + 16).unwrap_or(0); }
+        if ty == 6 { phdr_addr = bias.wrapping_add(rd64(elf, ph + 16).unwrap_or(0)); }
         if ty != 1 { continue; }
         let (Some(off), Some(va), Some(filesz), Some(memsz)) = (rd64(elf, ph + 8), rd64(elf, ph + 16), rd64(elf, ph + 32), rd64(elf, ph + 40)) else {
             return Err("ELF kaputt");
         };
-        let va = va + bias;
-        if va < USER_BASE || va.checked_add(memsz).map_or(true, |e| e > limit) || filesz > memsz || (off + filesz) as usize > elf.len() {
+        let va = va.wrapping_add(bias);
+        // beliebig viele, sich ueberdeckende Teile wuerden den Lader stundenlang beschaeftigen
+        total = total.saturating_add(memsz);
+        if total > 8 << 30 { return Err("Programm ist zu groß"); }
+        if va < USER_BASE || va.checked_add(memsz).map_or(true, |e| e > limit) || filesz > memsz || off.checked_add(filesz).map_or(true, |e| e > elf.len() as u64) {
             return Err("Programmteil außerhalb des erlaubten Bereichs");
         }
         if phdr_addr == 0 && off == 0 { phdr_addr = va + phoff as u64; }
@@ -469,13 +475,20 @@ fn load_elf(cr3: u64, frames: &mut Vec<u64>, elf: &[u8], bias: u64, limit: u64) 
             page += PAGE;
         }
         top = top.max((va + memsz + PAGE - 1) & !(PAGE - 1));
-        segs.push((va, memsz, rd32(elf, ph + 4).unwrap_or(0) & 1 != 0));
+        let fl = rd32(elf, ph + 4).unwrap_or(0) as u64;
+        segs.push((va & !(PAGE - 1), (va + memsz + PAGE - 1) & !(PAGE - 1), (fl >> 2 & 1) | (fl & 2) | (fl & 1) << 2));
     }
     if top == 0 { return Err("Programm ist leer"); }
-    // Ausfuehrungsschutz: erst alles Nicht-Code sperren, dann Code-Seiten freigeben
-    for &(va, len, x) in &segs { if !x { memory::set_user_nx(cr3, va, len, true); } }
-    for &(va, len, x) in &segs { if x { memory::set_user_nx(cr3, va, len, false); } }
-    Ok(Loaded { top, phdr: phdr_addr, entry: entry0 + bias, phnum: phnum as u64, phent: phent as u64 })
+    // Rechte je Programmteil: Code nie beschreibbar, Daten nie ausfuehrbar. Teilen sich zwei Teile
+    // eine Seite, gelten dort beide Rechte
+    for &(a, b, prot) in &segs { memory::set_user_prot(cr3, a, b - a, prot); }
+    for &(a, b, _) in &segs {
+        for page in [a, b.wrapping_sub(PAGE)] {
+            let both = segs.iter().filter(|s| s.0 <= page && page < s.1).fold(0, |p, s| p | s.2);
+            if both != 0 { memory::set_user_prot(cr3, page, PAGE, both); }
+        }
+    }
+    Ok(Loaded { top, phdr: phdr_addr, entry: entry0.wrapping_add(bias), phnum: phnum as u64, phent: phent as u64 })
 }
 
 fn interp_path(elf: &[u8]) -> Option<String> {
@@ -1272,8 +1285,9 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
                     }
                 }
             }
-            if a2 & 2 != 0 { memory::cow_cache(cr3, a0, len); } // Schreiben erlaubt: eigene Kopie
-            memory::set_user_nx(cr3, a0, len, a2 & 4 == 0);
+            // Schreiben erlaubt: eigene Kopie der geteilten Bibliotheksseiten
+            if a2 & 2 != 0 && !memory::cow_cache(cr3, a0, len) { f.rax = err(ENOMEM); return; }
+            memory::set_user_prot(cr3, a0, len, a2);
             f.rax = 0;
         }
         // madvise: DONTNEED/FREE geben Speicher zurueck (danach wieder Nullen)
@@ -1290,6 +1304,7 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
             if a0 & (PAGE - 1) != 0 || a1 == 0 || a1 > memory::USER_SIZE { f.rax = err(EINVAL); return; }
             let len = (a1 + PAGE - 1) & !(PAGE - 1);
             memory::unmap_user(cr3, a0, len);
+            { let _g = proc::LOCK.lock(); if let Some(s) = st(id) { shm_unmap(s, a0, a0.saturating_add(len)); } }
             // Adressbereich fuer spaetere mmap merken (nur im mmap-Bereich)
             if a0 >= BRK_LIMIT && a0.saturating_add(len) <= MMAP_END {
                 let _g = proc::LOCK.lock();
@@ -2726,7 +2741,7 @@ fn fork(f: &mut Frame, id: u32, cr3: u64, flags: u64, newsp: u64, ptid: u64, cti
     cs.fds = fds;
     // geteilter Speicher bleibt nach fork geteilt: Einblendungen mitzaehlen
     cs.shm_maps = s.shm_maps.clone();
-    for &i in &cs.shm_maps { if let Some(Some(m)) = shms().get_mut(i) { m.maps += 1; } }
+    for &(i, _, _) in &cs.shm_maps { if let Some(Some(m)) = shms().get_mut(i) { m.maps += 1; } }
     cs.brk = s.brk;
     cs.free_ranges = s.free_ranges.clone();
     cs.big = s.big.clone();
@@ -2930,6 +2945,7 @@ fn mmap(id: u32, cr3: u64, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, 
     let start = if fixed {
         if addr & (PAGE - 1) != 0 || addr < USER_BASE || addr.checked_add(len_p).map_or(true, |e| e > MMAP_END) { return err(EINVAL); }
         free_remove(&mut s.free_ranges, addr, len_p);
+        shm_unmap(s, addr, addr + len_p);
         s.free_pending.retain(|&(a, l, _)| a + l <= addr || a >= addr + len_p);
         addr
     } else if let Some(a) = { free_ripen(s); free_take(&mut s.free_ranges, len_p) } {
@@ -2967,14 +2983,14 @@ fn mmap(id: u32, cr3: u64, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, 
             }
             if ok { return start; }
             // Cache voll: normal kopieren (bereits geteilte Seiten zuerst in eigene umwandeln)
-            memory::cow_cache(cr3, start, len_p);
+            if !memory::cow_cache(cr3, start, len_p) { return err(ENOMEM); }
+            memory::set_user_prot(cr3, start, len_p, 3);
         }
         let o = (off as usize).min(fl.data.len());
         let n = (len as usize).min(fl.data.len() - o);
         if !memory::write_user(cr3, start, &fl.data[o..o + n]) { return err(EFAULT); }
     }
-    // ohne PROT_EXEC: Daten duerfen nicht als Code laufen
-    memory::set_user_nx(cr3, start, len_p, prot & 4 == 0);
+    memory::set_user_prot(cr3, start, len_p, prot);
     start
 }
 
@@ -2991,6 +3007,7 @@ fn mremap(id: u32, cr3: u64, old: u64, old_len: u64, new_len: u64, flags: u64, w
     let now = crate::idt::ticks();
     let drop_range = |s: &mut State, a: u64, l: u64| {
         memory::unmap_user(cr3, a, l);
+        shm_unmap(s, a, a + l);
         if s.free_pending.len() < 8192 { s.free_pending.push((a, l, now)); }
     };
     let fixed = flags & 2 != 0;
@@ -3000,12 +3017,13 @@ fn mremap(id: u32, cr3: u64, old: u64, old_len: u64, new_len: u64, flags: u64, w
     }
     // Nicht eingeblendeten Bereich ablehnen; das Ausfuehrungsrecht gilt auch fuer den Zuwachs
     if !memory::user_reserved(cr3, old) || !memory::user_reserved(cr3, old + ol - PAGE) { return err(EFAULT); }
-    let exec = memory::user_reserved_exec(cr3, old + ol - PAGE);
+    let prot = memory::user_prot(cr3, old + ol - PAGE);
     if flags & 1 == 0 { return err(ENOMEM); }
     let to = if fixed {
         if want & (PAGE - 1) != 0 || want < BRK_LIMIT || want.checked_add(nl).map_or(true, |e| e > MMAP_END) { return err(EINVAL); }
         if want < old + ol && old < want + nl { return err(EINVAL); }
         memory::unmap_user(cr3, want, nl);
+        shm_unmap(s, want, want + nl);
         free_remove(&mut s.free_ranges, want, nl);
         s.free_pending.retain(|&(a, l, _)| a + l <= want || a >= want + nl);
         want
@@ -3022,8 +3040,12 @@ fn mremap(id: u32, cr3: u64, old: u64, old_len: u64, new_len: u64, flags: u64, w
         if !memory::reserve_user_page(cr3, page, frames, false) { return err(ENOMEM); }
         page += PAGE;
     }
-    if nl > mv { memory::set_user_nx(cr3, to + mv, nl - mv, !exec); }
+    if nl > mv { memory::set_user_prot(cr3, to + mv, nl - mv, prot); }
     if !memory::move_user(cr3, old, to, mv, frames) { return err(ENOMEM); }
+    // geteilter Speicher zieht mit um
+    let moved: Vec<(usize, u64, u64)> = s.shm_maps.iter().filter(|m| m.1 < old + mv && m.2 > old)
+        .map(|&(i, a, b)| (i, to + (a.max(old) - old), to + (b.min(old + mv) - old))).collect();
+    for m in moved { if let Some(Some(x)) = shms().get_mut(m.0) { x.maps += 1; s.shm_maps.push(m); } }
     drop_range(s, old, ol);
     to
 }
@@ -4573,13 +4595,35 @@ fn shm_rw(i: usize, pos: usize, data: Option<&[u8]>, out: Option<&mut [u8]>) -> 
     Ok(n)
 }
 
+/// Bereich wird ausgehaengt oder ueberdeckt: geteilten Speicher dort loslassen (unter proc::LOCK).
+/// Ohne das blieben alle je benutzten Fensterpuffer bis zum Programmende belegt.
+fn shm_unmap(s: &mut State, from: u64, to: u64) {
+    let mut k = 0;
+    while k < s.shm_maps.len() {
+        let (i, a, b) = s.shm_maps[k];
+        if b <= from || a >= to { k += 1; continue; }
+        let (left, right) = (a < from, b > to);
+        match (left, right) {
+            (true, true) => {
+                s.shm_maps[k].2 = from;
+                s.shm_maps.push((i, to, b));
+                if let Some(Some(m)) = shms().get_mut(i) { m.maps += 1; }
+                k += 1;
+            }
+            (true, false) => { s.shm_maps[k].2 = from; k += 1; }
+            (false, true) => { s.shm_maps[k].1 = to; k += 1; }
+            (false, false) => { s.shm_maps.swap_remove(k); shm_release(i, false); }
+        }
+    }
+}
+
 /// Datei geschlossen (fd = true) oder Einblendung geloest; Seiten frei, wenn nichts mehr darauf zeigt
 fn shm_release(i: usize, fd: bool) {
     let Some(Some(m)) = shms().get_mut(i) else { return };
     if fd { m.refs = m.refs.saturating_sub(1); } else { m.maps = m.maps.saturating_sub(1); }
     if m.refs == 0 && m.maps == 0 {
         let m = shms()[i].take().unwrap();
-        memory::free_frames(&m.pages);
+        memory::free_later(&m.pages);
     }
 }
 
@@ -4599,6 +4643,12 @@ fn mmap_shm(id: u32, cr3: u64, addr: u64, len: u64, prot: u64, flags: u64, i: us
         s.mmap_next += len_p;
         a
     };
+    if flags & 0x10 != 0 {
+        // Was vorher dort lag, zuerst ganz aushaengen: sonst landete eine private Kopie in einer Seite,
+        // die sich dieses Programm mit anderen teilt
+        memory::unmap_user(cr3, start, len_p);
+        shm_unmap(s, start, start + len_p);
+    }
     let Some(p) = proc::find(tgid(id)) else { return err(ENOMEM) };
     let Some(Some(m)) = shms().get(i) else { return err(EBADF) };
     let pages: Vec<u64> = m.pages.clone();
@@ -4621,9 +4671,9 @@ fn mmap_shm(id: u32, cr3: u64, addr: u64, len: u64, prot: u64, flags: u64, i: us
     }
     if shared {
         if let Some(Some(m)) = shms().get_mut(i) { m.maps += 1; }
-        if let Some(s) = st(id) { s.shm_maps.push(i); }
+        if let Some(s) = st(id) { s.shm_maps.push((i, start, start + len_p)); }
     }
-    memory::set_user_nx(cr3, start, len_p, prot & 4 == 0);
+    memory::set_user_prot(cr3, start, len_p, prot);
     start
 }
 

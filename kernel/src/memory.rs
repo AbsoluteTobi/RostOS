@@ -508,6 +508,81 @@ fn user_zero_page() -> Option<u64> {
     zero_page()
 }
 
+// Zugriffsrechte einer Programmseite. Sie stehen zusaetzlich in freien Bits des Eintrags, damit sie
+// auch fuer erst reservierte Seiten gelten: RO_BIT = nur lesen, NONE_BIT = gar kein Zugriff.
+const RO_BIT: u64 = 1 << 52;
+const NONE_BIT: u64 = 1 << 53;
+const PROT_BITS: u64 = RO_BIT | NONE_BIT | NX_BIT;
+
+/// Eintrag fuer eine eigene Seite mit den Rechten aus `prot` (Bits RO, NONE, NX)
+fn private_pte(phys: u64, prot: u64) -> u64 {
+    phys | PRESENT | (prot & PROT_BITS) | if prot & RO_BIT == 0 { WRITABLE } else { 0 } | if prot & NONE_BIT == 0 { USER_BIT } else { 0 }
+}
+
+/// mprotect: Rechte (1 lesen, 2 schreiben, 4 ausfuehren) fuer alle Seiten im Bereich setzen
+pub fn set_user_prot(pml4: u64, va: u64, len: u64, prot: u64) {
+    let nx_on = NX_ON.load(Ordering::Relaxed);
+    let bits = if prot & 2 == 0 { RO_BIT } else { 0 } | if prot & 7 == 0 { NONE_BIT } else { 0 } | if prot & 4 == 0 && nx_on { NX_BIT } else { 0 };
+    let (mut page, end) = user_span(va, len);
+    let mut less = false;
+    let _g = LAZY_LOCK.lock();
+    while page < end {
+        let Some(e) = user_pte_any(pml4, page) else { page = next_table(page); continue };
+        unsafe {
+            let old = *e;
+            if old & (PRESENT | LAZY_BIT) != 0 {
+                let mut new = (old & !(PROT_BITS | WRITABLE | USER_BIT)) | bits;
+                if old & PRESENT != 0 {
+                    // Seiten aus dem Bibliotheks-Cache werden nie beschreibbar
+                    if bits & RO_BIT == 0 && old & CACHE_BIT == 0 { new |= WRITABLE; }
+                    if bits & NONE_BIT == 0 { new |= USER_BIT; }
+                }
+                if new != old {
+                    *e = new;
+                    if old & PRESENT != 0 {
+                        core::arch::asm!("invlpg [{}]", in(reg) page, options(nostack));
+                        less |= (old & (WRITABLE | USER_BIT)) & !new != 0 || new & NX_BIT & !old != 0;
+                    }
+                }
+            }
+        }
+        page += PAGE;
+    }
+    // weniger Rechte: auch die anderen Kerne muessen das bald merken
+    if less { TLB_GEN.fetch_add(1, Ordering::Release); }
+}
+
+/// Rechte der Seite bei va wie bei mprotect
+pub fn user_prot(pml4: u64, va: u64) -> u64 {
+    user_pte_any(pml4, va).map_or(0, |e| {
+        let v = unsafe { *e };
+        if v & NONE_BIT != 0 { 0 } else { 1 | if v & RO_BIT == 0 { 2 } else { 0 } | if v & NX_BIT == 0 { 4 } else { 0 } }
+    })
+}
+
+/// Waere dieser Zugriff (Fehlercode des Seitenfehlers) laut Seitentabelle erlaubt?
+pub fn user_access_ok(pml4: u64, va: u64, error: u64) -> bool {
+    user_pte_any(pml4, va).map_or(false, |e| {
+        let v = unsafe { *e };
+        v & PRESENT != 0 && v & USER_BIT != 0 && (error & 2 == 0 || v & WRITABLE != 0) && (error & 0x10 == 0 || v & NX_BIT == 0)
+    })
+}
+
+/// Seiten geteilten Speichers freigeben, sobald sicher kein Kern sie mehr im TLB hat
+pub fn free_later(pages: &[u64]) {
+    let t = crate::idt::ticks() + 30;
+    let _g = LAZY_LOCK.lock();
+    unsafe { (*addr_of_mut!(QUARANTINE)).extend(pages.iter().map(|&p| (p, t))); }
+    TLB_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Abgelaufene Wartezeiten: Seiten zurueckgeben
+pub fn quarantine_sweep() {
+    let now = crate::idt::ticks();
+    let _g = LAZY_LOCK.lock();
+    unsafe { (*addr_of_mut!(QUARANTINE)).retain(|&(p, t)| if t <= now { free_pages(p, 0); false } else { true }); }
+}
+
 fn zero_page() -> Option<u64> {
     let p = alloc_pages(0)?;
     unsafe { crate::mem::memset(p as *mut u8, 0, PAGE as usize) };
@@ -608,7 +683,12 @@ pub fn reserve_user_page(pml4: u64, va: u64, frames: &mut Vec<u64>, zero: bool) 
                 core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
             }
         } else if *e & PRESENT != 0 {
-            if zero { crate::mem::memset((*e & ADDR_MASK) as *mut u8, 0, PAGE as usize); }
+            if zero {
+                crate::mem::memset((*e & ADDR_MASK) as *mut u8, 0, PAGE as usize);
+                // neue Einblendung an alter Stelle: alte Rechte gelten nicht mehr
+                *e = private_pte(*e & ADDR_MASK, *e & NX_BIT);
+                core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
+            }
         } else {
             *e = LAZY_BIT | if NX_ON.load(Ordering::Relaxed) { NX_BIT } else { 0 };
         }
@@ -625,7 +705,7 @@ pub fn materialize(pml4: u64, va: u64) -> Option<u64> {
         if *e & LAZY_BIT == 0 { return None; }
         let page = user_zero_page()?;
         lazy_map().entry(pml4).or_default().insert(page);
-        *e = page | PRESENT | WRITABLE | USER_BIT | (*e & NX_BIT);
+        *e = private_pte(page, *e);
         Some(page)
     }
 }
@@ -640,14 +720,14 @@ pub fn map_cache_page(pml4: u64, va: u64, phys: u64, nx: bool, frames: &mut Vec<
         let Some(e) = user_pte_make(pml4, va, frames) else { return false };
         // eine vorher private Seite bleibt in ihrer Liste (wird mit dem Programm frei)
         let nxb = if nx && NX_ON.load(Ordering::Relaxed) { NX_BIT } else { 0 };
-        *e = (phys & ADDR_MASK) | PRESENT | USER_BIT | SHARED_BIT | CACHE_BIT | nxb;
+        *e = (phys & ADDR_MASK) | PRESENT | USER_BIT | SHARED_BIT | CACHE_BIT | RO_BIT | nxb;
         core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
         true
     }
 }
 
-/// Cache-Seiten im Bereich durch eigene, beschreibbare Kopien ersetzen
-pub fn cow_cache(pml4: u64, va: u64, len: u64) {
+/// Cache-Seiten im Bereich durch eigene Kopien ersetzen. false = kein Speicher
+pub fn cow_cache(pml4: u64, va: u64, len: u64) -> bool {
     let (mut page, end) = user_span(va, len);
     while page < end {
         let Some(e) = user_pte_any(pml4, page) else { page = next_table(page); continue };
@@ -656,10 +736,11 @@ pub fn cow_cache(pml4: u64, va: u64, len: u64) {
                 if *e & PRESENT != 0 && *e & CACHE_BIT != 0 {
                     let _g = LAZY_LOCK.lock();
                     if *e & CACHE_BIT != 0 {
-                        if let Some(np) = alloc_pages(0) {
+                        let Some(np) = user_zero_page() else { return false };
+                        {
                             core::ptr::copy_nonoverlapping((*e & ADDR_MASK) as *const u8, np as *mut u8, PAGE as usize);
                             lazy_map().entry(pml4).or_default().insert(np);
-                            *e = np | PRESENT | WRITABLE | USER_BIT | (*e & NX_BIT);
+                            *e = private_pte(np, *e);
                             core::arch::asm!("invlpg [{}]", in(reg) page, options(nostack));
                         }
                     }
@@ -668,6 +749,7 @@ pub fn cow_cache(pml4: u64, va: u64, len: u64) {
         }
         page += PAGE;
     }
+    true
 }
 
 /// Bei Bedarf angelegte Seiten eines Adressraums abholen (zum Freigeben mit dessen Seiten)
@@ -700,7 +782,7 @@ pub fn discard_user(pml4: u64, va: u64, len: u64) {
             if v & PRESENT != 0 && v & SHARED_BIT == 0 {
                 let phys = v & ADDR_MASK;
                 if lazy_map().get_mut(&pml4).map_or(false, |s| s.remove(&phys)) {
-                    *e = LAZY_BIT | (v & NX_BIT);
+                    *e = LAZY_BIT | (v & PROT_BITS);
                     core::arch::asm!("invlpg [{}]", in(reg) page, options(nostack));
                     quar.push((phys, now + 30));
                     any = true;
@@ -749,11 +831,6 @@ pub fn unmap_user(pml4: u64, va: u64, len: u64) {
 /// Ist die Seite eingeblendet oder reserviert?
 pub fn user_reserved(pml4: u64, va: u64) -> bool {
     user_pte_any(pml4, va).map_or(false, |e| unsafe { *e & (PRESENT | LAZY_BIT) != 0 })
-}
-
-/// ... und ausfuehrbar?
-pub fn user_reserved_exec(pml4: u64, va: u64) -> bool {
-    user_pte_any(pml4, va).map_or(false, |e| unsafe { *e & NX_BIT == 0 })
 }
 
 /// mremap: Seiten von `from` nach `to` umhaengen (ohne zu kopieren). `to` muss frei sein.
@@ -824,11 +901,6 @@ pub fn set_user_nx(pml4: u64, va: u64, len: u64, nx: bool) {
     }
 }
 
-/// Ist die Seite eingeblendet und (jetzt) ausfuehrbar? (fuer veraltete TLB-Eintraege)
-pub fn user_page_exec(pml4: u64, va: u64) -> bool {
-    user_pte(pml4, va).map_or(false, |e| unsafe { *e & PRESENT != 0 && *e & NX_BIT == 0 })
-}
-
 fn user_pte(pml4: u64, va: u64) -> Option<*mut u64> {
     if va < USER_BASE || va >= USER_BASE + USER_SIZE { return None; }
     unsafe {
@@ -896,8 +968,12 @@ pub fn write_user(pml4: u64, va: u64, data: &[u8]) -> bool {
     let mut done = 0usize;
     while done < data.len() {
         let a = va + done as u64;
-        cow_cache(pml4, a, 1); // nie in eine geteilte Bibliotheksseite schreiben
-        let Some(phys) = user_page_phys(pml4, a) else { return false };
+        if user_page_phys(pml4, a).is_none() { return false; }
+        // Nur wohin das Programm selbst schreiben darf: sonst koennte es ueber den Kernel (z. B. mit
+        // read) schreibgeschuetzte oder mit anderen Programmen geteilte Seiten veraendern
+        let Some(e) = user_pte(pml4, a).map(|e| unsafe { *e }) else { return false };
+        if e & PRESENT == 0 || e & WRITABLE == 0 { return false; }
+        let phys = (e & ADDR_MASK) + (a & 0xFFF);
         let n = ((PAGE - (a & 0xFFF)) as usize).min(data.len() - done);
         unsafe { core::ptr::copy_nonoverlapping(data.as_ptr().add(done), phys as *mut u8, n) };
         done += n;
@@ -940,8 +1016,8 @@ pub fn clone_user(src: u64, frames: &mut Vec<u64>) -> Option<u64> {
                     }
                     let np = map_user_page(dst, va, frames)?;
                     core::ptr::copy_nonoverlapping((e1 & ADDR_MASK) as *const u8, np as *mut u8, PAGE as usize);
-                    // Ausfuehrungsschutz mit uebernehmen
-                    if e1 & NX_BIT != 0 { if let Some(d) = user_pte(dst, va) { *d |= NX_BIT; } }
+                    // Rechte mit uebernehmen
+                    if let Some(d) = user_pte(dst, va) { *d = private_pte(np, e1); }
                 }
             }
         }

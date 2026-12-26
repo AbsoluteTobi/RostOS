@@ -728,7 +728,7 @@ impl App for Settings {
             Act::LogFlush => {
                 let n = crate::klog::flush_now();
                 if n > 0 { sys.toast("ROSTOS.TXT geschrieben – Stick am PC öffnen und die Datei schicken"); }
-                else { sys.toast("Kein Startmedium mit ROSTOS.TXT gefunden (neues Image nötig)"); }
+                else { sys.toast("ROSTOS.TXT nicht geschrieben – Grund im Terminal: log Protokoll"); }
             }
             Act::UpdCheck => crate::update::start_check(),
             Act::UpdInstall => crate::update::start_install(),

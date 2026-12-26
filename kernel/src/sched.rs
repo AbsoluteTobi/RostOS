@@ -441,11 +441,13 @@ pub fn exit() -> ! {
 }
 
 unsafe fn wrmsr_fs(v: u64) {
+    let v = if v < 1 << 47 { v } else { 0 }; // ungueltige Adresse (z. B. aus clone) wuerde den Kernel anhalten
     core::arch::asm!("wrmsr", in("ecx") 0xC000_0100u32, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nostack));
 }
 
 /// GS-Basis der Programme: im Kernel steht sie im Tausch-Register (swapgs)
 unsafe fn wrmsr_user_gs(v: u64) {
+    let v = if v < 1 << 47 { v } else { 0 };
     core::arch::asm!("wrmsr", in("ecx") 0xC000_0102u32, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nostack));
 }
 
@@ -489,6 +491,7 @@ pub fn kill(id: u32) -> bool {
 /// Beendete Tasks aufraeumen (Stack freigeben)
 pub fn reap() {
     crate::memory::refill_reserve();
+    crate::memory::quarantine_sweep();
     crate::memory::vault_fill();
     let mut slots: Vec<usize> = Vec::new();
     let mut procs: Vec<u32> = Vec::new();
@@ -641,12 +644,12 @@ pub fn on_exception(f: &mut Frame) {
             unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack)) };
             if crate::memory::materialize(cr3 & 0x000F_FFFF_FFFF_F000, a & !0xFFF).is_some() { return; }
         }
-        // Ausfuehren einer Seite, die inzwischen ausfuehrbar ist (veralteter TLB-Eintrag): einfach nochmal
-        if f.vector == 14 && f.error & 0x10 != 0 {
+        // Zugriff, der inzwischen erlaubt ist (veralteter TLB-Eintrag nach mprotect): einfach nochmal
+        if f.vector == 14 && f.error & 1 != 0 {
             let a = crate::idt::read_cr2();
             let cr3: u64;
             unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack)) };
-            if crate::memory::user_page_exec(cr3 & 0x000F_FFFF_FFFF_F000, a) {
+            if crate::memory::user_access_ok(cr3 & 0x000F_FFFF_FFFF_F000, a, f.error) {
                 unsafe { core::arch::asm!("invlpg [{}]", in(reg) a, options(nostack)); }
                 return;
             }

@@ -621,7 +621,7 @@ impl Terminal {
                 // Systemprotokoll (letzte 40 Zeilen); "log schreiben" legt es als ROSTOS.TXT auf den Stick
                 if arg == Some("schreiben") {
                     let n = crate::klog::flush_now();
-                    self.print(&if n > 0 { format!("ROSTOS.TXT auf {} Startmedium geschrieben", n) } else { String::from("Kein Startmedium mit ROSTOS.TXT gefunden") });
+                    self.print(&if n > 0 { format!("ROSTOS.TXT auf {} Startmedium geschrieben", n) } else { String::from("ROSTOS.TXT nicht geschrieben (Grund: log Protokoll)") });
                 } else if let Some(q) = arg {
                     // nur Zeilen mit dem Suchbegriff (z. B. "log Absturz")
                     let all: Vec<String> = crate::klog::all().into_iter().filter(|l| l.contains(q)).collect();

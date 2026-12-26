@@ -23,6 +23,15 @@ impl Frame {
     pub fn zeroed() -> Self {
         unsafe { core::mem::zeroed() }
     }
+    /// Letzte Kontrolle vor der Rueckkehr in ein Programm. Signal-Rahmen, Signal-Handler, Startadressen
+    /// und Threads liefern Werte, die das Programm frei waehlt. Unzulaessige Werte wuerden erst beim
+    /// `fxrstor`/`iretq` im Kernel auffallen und den Rechner anhalten.
+    pub fn make_safe(&mut self) {
+        if self.rip >= 1 << 47 { self.rip = 0; } // dort ist nie etwas: das Programm stuerzt sauber ab
+        self.rflags = (self.rflags & !0x3000) | 0x202; // nie Ein-/Ausgaberechte (IOPL), Interrupts immer an
+        self.fx[26] = 0; // MXCSR: reservierte Bits
+        self.fx[27] = 0;
+    }
     /// Gueltigen FPU/SSE-Startzustand setzen
     pub fn init_fpu(&mut self) {
         self.fx[0..2].copy_from_slice(&0x037Fu16.to_le_bytes()); // FCW
@@ -183,6 +192,7 @@ pub extern "C" fn isr_dispatch(f: &mut Frame) {
         0..=31 => crate::sched::on_exception(f),
         _ => {}
     }
+    if f.cs & 3 == 3 { f.make_safe(); }
 }
 
 pub const EXCEPTION_NAMES: [&str; 32] = [

@@ -128,7 +128,7 @@ pub fn start(name: &str, elf: &[u8], watched: bool) -> Result<u32, &'static str>
         if va < USER_BASE || va.checked_add(memsz).map_or(true, |e| e > HEAP_LIMIT) || filesz > memsz {
             return fail(&frames, "Programmteil außerhalb des erlaubten Bereichs");
         }
-        if (off + filesz) as usize > elf.len() { return fail(&frames, "ELF abgeschnitten"); }
+        if off.checked_add(filesz).map_or(true, |e| e > elf.len() as u64) { return fail(&frames, "ELF abgeschnitten"); }
         let mut page = va & !(PAGE - 1);
         while page < va + memsz {
             let Some(phys) = memory::map_user_page(cr3, page, &mut frames) else { return fail(&frames, "kein Speicher") };

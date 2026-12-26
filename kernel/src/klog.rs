@@ -150,22 +150,46 @@ fn render(size: usize) -> Vec<u8> {
 }
 
 static WRITTEN: AtomicU64 = AtomicU64::new(u64::MAX);
+static COMPLAINED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Protokoll jetzt auf alle Startmedien schreiben; liefert die Zahl der Laufwerke
 pub fn flush_now() -> usize {
     let targets = locate();
+    let mut good = 0;
+    let mut problem: Option<&'static str> = None;
+    if targets.is_empty() { problem = Some(if crate::blk::all().iter().any(|d| d.kind == "USB") { "kein Laufwerk mit ROSTOS.TXT gefunden" } else { "der USB-Stick wurde nicht erkannt" }); }
     for &(disk, lba, size) in &targets {
         let mut data = render(size);
         data.resize(size.div_ceil(512) * 512, b' ');
-        let _ = crate::blk::with(disk, |d| { let r = d.write(lba, &data); let _ = d.flush(); r });
+        // danach zuruecklesen: manche Sticks melden Erfolg, ohne zu schreiben
+        let r = crate::blk::with(disk, |d| {
+            d.write(lba, &data)?;
+            let _ = d.flush();
+            let mut back = alloc::vec![0u8; 4096];
+            d.read(lba, &mut back)?;
+            if back[..] == data[..4096] { Ok(()) } else { Err("der Stick hat die Daten nicht übernommen") }
+        }).unwrap_or(Err("Laufwerk verschwunden"));
+        match r { Ok(()) => good += 1, Err(e) => problem = Some(e) }
+    }
+    if good == 0 {
+        if let Some(e) = problem {
+            // einmal sichtbar melden, sonst sucht man auf dem Stick vergeblich
+            if !COMPLAINED.swap(true, Ordering::Relaxed) {
+                log(&format!("Protokoll: nicht geschrieben: {}", e));
+                crate::desktop::notify(format!("ROSTOS.TXT nicht geschrieben: {}", e));
+            }
+        }
     }
     WRITTEN.store(CHANGES.load(Ordering::Relaxed), Ordering::Relaxed);
-    targets.len()
+    good
 }
 
-/// Hintergrund-Task: schreibt alle 20 Sekunden, wenn es Neues gibt
+/// Hintergrund-Task: schreibt bald nach dem Start (falls danach etwas schiefgeht), nach 8 Sekunden
+/// und dann alle 20 Sekunden, wenn es Neues gibt
 pub fn task() {
-    crate::sched::sleep_ms(8000);
+    crate::sched::sleep_ms(1500);
+    flush_now();
+    crate::sched::sleep_ms(6500);
     loop {
         if CHANGES.load(Ordering::Relaxed) != WRITTEN.load(Ordering::Relaxed) { flush_now(); }
         crate::sched::sleep_ms(20_000);
