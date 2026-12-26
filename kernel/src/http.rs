@@ -11,7 +11,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub const USER_AGENT: &str = "Mozilla/5.0 (X11; RostOS x86_64; rv:0.5) RostBrowser/0.5";
-const MAX_BODY: usize = 16 * 1024 * 1024;
+/// Groesste Antwort: ein Viertel des freien Speichers (64 MiB bis 1 GiB). Fest 16 MiB waren zu
+/// wenig fuer das Update-Paket (31 MB) und fuer groessere Downloads.
+fn max_body() -> usize { ((crate::memory::stats().frames_free * 4096 / 4) as usize).clamp(64 << 20, 1 << 30) }
 
 pub struct Response {
     pub status: u16,
@@ -58,6 +60,8 @@ impl Url {
             _ => (hostport, if https { 443 } else { 80 }),
         };
         if host.is_empty() { return None; }
+        // Zeilenumbrueche oder Leerzeichen koennten eigene Kopfzeilen in die Anfrage schmuggeln
+        if host.bytes().chain(path.bytes()).any(|b| b <= b' ' || b == 0x7F) { return None; }
         let path = if path.starts_with('?') { format!("/{}", path) } else { String::from(path) };
         Some(Url { https, host: host.to_ascii_lowercase(), port, path })
     }
@@ -127,40 +131,50 @@ pub fn url_encode(s: &str) -> String {
 // ------------------------------------------------------------------ Cookies
 
 static CLOCK: AtomicBool = AtomicBool::new(false);
-static mut COOKIES: Vec<(String, String, String)> = Vec::new(); // (Host, Name, Wert)
+/// (Host, Name, Wert, nur verschluesselt, gilt auch fuer Unterseiten wie www.)
+type Cookie = (String, String, String, bool, bool);
+static mut COOKIES: Vec<Cookie> = Vec::new();
 
-fn with_cookies<R>(f: impl FnOnce(&mut Vec<(String, String, String)>) -> R) -> R {
+fn with_cookies<R>(f: impl FnOnce(&mut Vec<Cookie>) -> R) -> R {
     while CLOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { crate::sched::yield_now(); }
     let r = f(unsafe { &mut *core::ptr::addr_of_mut!(COOKIES) });
     CLOCK.store(false, Ordering::Release);
     r
 }
 
-fn cookie_header(host: &str) -> Option<String> {
+fn cookie_header(host: &str, https: bool) -> Option<String> {
     with_cookies(|c| {
         let v: Vec<String> = c.iter()
-            .filter(|(h, _, _)| host == h || host.ends_with(&format!(".{}", h)))
-            .map(|(_, n, v)| format!("{}={}", n, v)).collect();
+            .filter(|(h, _, _, sec, sub)| (https || !sec) && (host == h || *sub && host.ends_with(&format!(".{}", h))))
+            .map(|(_, n, v, _, _)| format!("{}={}", n, v)).collect();
         if v.is_empty() { None } else { Some(v.join("; ")) }
     })
 }
 
-fn store_cookie(host: &str, set: &str) {
+fn store_cookie(host: &str, https: bool, set: &str) {
     let mut parts = set.split(';');
     let Some((name, value)) = parts.next().and_then(|p| p.split_once('=')) else { return };
+    if set.len() > 8192 || set.bytes().any(|b| b < b' ') { return; }
     let mut domain = String::from(host);
+    let (mut secure, mut sub) = (false, false);
     for p in parts {
+        if p.trim().eq_ignore_ascii_case("secure") { secure = true; }
         if let Some((k, v)) = p.trim().split_once('=') {
             if k.eq_ignore_ascii_case("domain") {
                 let d = v.trim().trim_start_matches('.').to_ascii_lowercase();
-                if host == d || host.ends_with(&format!(".{}", d)) { domain = d; }
+                // nie fuer eine ganze Endung ("de", "co.uk"): sonst saehen fremde Seiten die Cookies
+                let tld = !d.contains('.') || (d.len() <= 6 && d.matches('.').count() == 1 && d.split('.').next().map_or(false, |x| x.len() <= 3) && d.rsplit('.').next().map_or(false, |x| x.len() == 2));
+                if host == d || (!tld && host.ends_with(&format!(".{}", d))) { domain = d; sub = !tld; }
             }
         }
     }
     let (name, value) = (String::from(name.trim()), String::from(value.trim()));
+    if secure && !https { return; }
     with_cookies(|c| {
-        c.retain(|(h, n, _)| !(h == &domain && n == &name));
-        if c.len() < 500 && !value.is_empty() { c.push((domain, name, value)); }
+        // eine unverschluesselte Seite darf ein geschuetztes Cookie nicht ersetzen
+        if !https && c.iter().any(|(h, n, _, s, _)| *s && h == &domain && n == &name) { return; }
+        c.retain(|(h, n, _, _, _)| !(h == &domain && n == &name));
+        if c.len() < 500 && !value.is_empty() { c.push((domain, name, value, secure, sub)); }
     });
 }
 
@@ -202,6 +216,10 @@ pub fn request(method: &str, url: &str, body: Option<(&str, &[u8])>) -> Result<R
         if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = r.header("location") {
                 let next = u.join(loc).ok_or("Ungültige Weiterleitung")?;
+                // Von verschluesselt nach unverschluesselt nie still weitergehen: dort koennte jeder mitlesen und aendern
+                if u.https && !Url::parse(&next).map_or(false, |n| n.https) { return Err(String::from("Weiterleitung auf eine unverschlüsselte Adresse abgelehnt")); }
+                // Formulardaten nicht an eine andere Seite weiterreichen
+                if body.is_some() && Url::parse(&next).map_or(true, |n| n.host != u.host) { body = None; method = String::from("GET"); }
                 if r.status == 303 || ((r.status == 301 || r.status == 302) && method == "POST") {
                     method = String::from("GET");
                     body = None;
@@ -226,7 +244,7 @@ fn once(method: &str, u: &Url, body: Option<(&str, &[u8])>) -> Result<Response, 
     let mut req = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: text/html,application/xhtml+xml,image/png,image/jpeg,*/*;q=0.8\r\nAccept-Language: de-AT,de;q=0.9,en;q=0.7\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
         method, u.path, if (u.https && u.port == 443) || (!u.https && u.port == 80) { u.host.clone() } else { format!("{}:{}", u.host, u.port) }, USER_AGENT);
-    if let Some(c) = cookie_header(&u.host) { req.push_str(&format!("Cookie: {}\r\n", c)); }
+    if let Some(c) = cookie_header(&u.host, u.https) { req.push_str(&format!("Cookie: {}\r\n", c)); }
     if let Some((t, b)) = body { req.push_str(&format!("Content-Type: {}\r\nContent-Length: {}\r\n", t, b.len())); }
     req.push_str("\r\n");
     let mut out = req.into_bytes();
@@ -251,7 +269,7 @@ fn once(method: &str, u: &Url, body: Option<(&str, &[u8])>) -> Result<Response, 
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let (k, v) = (k.trim().to_string(), v.trim().to_string());
-            if k.eq_ignore_ascii_case("set-cookie") { store_cookie(&u.host, &v); }
+            if k.eq_ignore_ascii_case("set-cookie") { store_cookie(&u.host, u.https, &v); }
             headers.push((k, v));
         }
     }
@@ -259,6 +277,7 @@ fn once(method: &str, u: &Url, body: Option<(&str, &[u8])>) -> Result<Response, 
     let chunked = get("transfer-encoding").map_or(false, |v| v.to_ascii_lowercase().contains("chunked"));
     let length: Option<usize> = get("content-length").and_then(|v| v.parse().ok());
     let mut rest = data.split_off(head_end + 4);
+    let max = max_body();
     let no_body = method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
 
     // Inhalt lesen
@@ -268,13 +287,17 @@ fn once(method: &str, u: &Url, body: Option<(&str, &[u8])>) -> Result<Response, 
             DL_BYTES.store(rest.len(), core::sync::atomic::Ordering::Relaxed);
             if let Some(l) = length { if rest.len() >= l { rest.truncate(l); break; } }
             if chunked && chunked_complete(&rest) { break; }
-            if rest.len() > MAX_BODY { return Err(String::from("Seite zu groß (über 16 MB)")); }
+            if rest.len() > max { return Err(format!("Zu groß (über {} MB)", max >> 20)); }
             let n = match s.read(&mut buf, 15_000) {
                 Ok(n) => n,
                 Err(e) if !rest.is_empty() && length.is_none() && !chunked => { let _ = e; 0 }
                 Err(e) => return Err(e),
             };
-            if n == 0 { break; }
+            if n == 0 {
+                // zu frueh zu Ende: nie eine halbe Datei als fertig ausgeben
+                if length.map_or(false, |l| rest.len() < l) || chunked { return Err(String::from("Übertragung abgebrochen (unvollständig)")); }
+                break;
+            }
             rest.extend_from_slice(&buf[..n]);
         }
     } else {
@@ -282,10 +305,10 @@ fn once(method: &str, u: &Url, body: Option<(&str, &[u8])>) -> Result<Response, 
     }
     let mut body = if chunked { dechunk(&rest) } else { rest };
     match get("content-encoding").map(|v| v.to_ascii_lowercase()).as_deref() {
-        Some("gzip") | Some("x-gzip") => body = gunzip(&body).ok_or("gzip-Daten kaputt")?,
+        Some("gzip") | Some("x-gzip") => body = gunzip(&body, max).ok_or("gzip-Daten kaputt")?,
         Some("deflate") => {
-            body = miniz_oxide::inflate::decompress_to_vec_zlib(&body)
-                .or_else(|_| miniz_oxide::inflate::decompress_to_vec(&body))
+            body = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&body, max)
+                .or_else(|_| miniz_oxide::inflate::decompress_to_vec_with_limit(&body, max))
                 .map_err(|_| String::from("deflate-Daten kaputt"))?
         }
         _ => {}
@@ -301,12 +324,12 @@ pub static DL_TOTAL: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomi
 fn chunked_complete(d: &[u8]) -> bool {
     let mut i = 0;
     loop {
-        let Some(e) = d[i..].windows(2).position(|w| w == b"\r\n") else { return false };
+        let Some(e) = d.get(i..).and_then(|r| r.windows(2).position(|w| w == b"\r\n")) else { return false };
         let line = core::str::from_utf8(&d[i..i + e]).unwrap_or("");
         let Ok(n) = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16) else { return true };
         i += e + 2;
         if n == 0 { return true; }
-        if i + n + 2 > d.len() { return false; }
+        if n > d.len() || i + n + 2 > d.len() { return false; }
         i += n + 2;
     }
 }
@@ -314,18 +337,19 @@ fn chunked_complete(d: &[u8]) -> bool {
 fn dechunk(d: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
-    while let Some(e) = d[i..].windows(2).position(|w| w == b"\r\n") {
+    while let Some(e) = d.get(i..).and_then(|r| r.windows(2).position(|w| w == b"\r\n")) {
         let line = core::str::from_utf8(&d[i..i + e]).unwrap_or("");
         let Ok(n) = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16) else { break };
         i += e + 2;
-        if n == 0 || i + n > d.len() { break; }
+        if n == 0 || n > d.len() || i + n > d.len() { break; }
         out.extend_from_slice(&d[i..i + n]);
         i += n + 2;
     }
     out
 }
 
-fn gunzip(d: &[u8]) -> Option<Vec<u8>> {
+/// `max`: eine winzige Datei kann sich auf viele Gigabyte entpacken ("Zip-Bombe")
+fn gunzip(d: &[u8], max: usize) -> Option<Vec<u8>> {
     if d.len() < 18 || d[0] != 0x1F || d[1] != 0x8B || d[2] != 8 { return None; }
     let flags = d[3];
     let mut i = 10;
@@ -333,5 +357,5 @@ fn gunzip(d: &[u8]) -> Option<Vec<u8>> {
     if flags & 8 != 0 { while *d.get(i)? != 0 { i += 1; } i += 1; }
     if flags & 16 != 0 { while *d.get(i)? != 0 { i += 1; } i += 1; }
     if flags & 2 != 0 { i += 2; }
-    miniz_oxide::inflate::decompress_to_vec(d.get(i..)?).ok()
+    miniz_oxide::inflate::decompress_to_vec_with_limit(d.get(i..)?, max).ok()
 }

@@ -417,6 +417,7 @@ impl Sheet {
 pub fn parse_color(v: &str) -> Option<u32> {
     let v = v.trim().to_ascii_lowercase();
     if let Some(h) = v.strip_prefix('#') {
+        if !h.is_ascii() { return None; } // sonst laege der Schnitt mitten in einem Zeichen
         let x = |s: &str| u32::from_str_radix(s, 16).ok();
         return match h.len() {
             3 | 4 => { let r = x(&h[0..1])?; let g = x(&h[1..2])?; let b = x(&h[2..3])?; Some((r * 17) << 16 | (g * 17) << 8 | b * 17) }

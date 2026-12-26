@@ -9,7 +9,9 @@ if [ ! -f "$FF/rostos-version" ]; then
 fi
 export HOME=/home
 PROFIL=$HOME/.firefox
-mkdir -p "$PROFIL" "$HOME/Downloads"
+# eigener Ordner fuer Zwischendateien; auf den gemeinsamen /tmp hat Firefox keinen Zugriff
+export TMPDIR=/tmp/firefox
+mkdir -p "$PROFIL" "$HOME/Downloads" "$HOME/.cache/mozilla" "$TMPDIR"
 cp /usr/share/rostos/firefox-user.js "$PROFIL/user.js"
 # Bibliotheken und Daten liegen alle im Firefox-Ordner
 export LD_LIBRARY_PATH="$FF/libs"
@@ -22,7 +24,9 @@ export FONTCONFIG_FILE=/etc/fonts/fonts.conf
 export GDK_BACKEND=wayland MOZ_ENABLE_WAYLAND=1 LIBGL_ALWAYS_SOFTWARE=1
 export NO_AT_BRIDGE=1 GTK_A11Y=none DBUS_SESSION_BUS_ADDRESS=disabled:
 # RostOS hat noch keinen seccomp-Filter und keine Namensraeume: Die Firefox-Sandbox kann nicht
-# arbeiten. Firefox weist oben im Fenster selbst darauf hin.
+# arbeiten. Firefox weist oben im Fenster selbst darauf hin. Dafuer sperrt der RostOS-Kernel ganz
+# Firefox in einen Kaefig: Es sieht nur sein Profil und Downloads, alle anderen Dateien nicht.
 export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1
 export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_CRASHREPORTER_DISABLE=1
-exec "$FF/firefox-bin" --profile "$PROFIL" "$@"
+cd "$HOME/Downloads"
+exec /bin/kaefig -r /usr -r /lib -r /lib64 -r /etc -w "$PROFIL" -w "$HOME/Downloads" -w "$HOME/.cache/mozilla" -w "$TMPDIR" -- "$FF/firefox-bin" --profile "$PROFIL" "$@"

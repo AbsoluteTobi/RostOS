@@ -32,6 +32,7 @@ pub unsafe fn init_cpu(cpu: usize) {
         asm!("wrmsr", in("ecx") 0xC000_0080u32, in("eax") lo | (1 << 11), in("edx") hi, options(nostack));
         if cpu == 0 { crate::memory::NX_ON.store(true, core::sync::atomic::Ordering::Relaxed); }
     }
+    crate::security::init_cpu(cpu);
 }
 
 /// Nummer des Kerns, auf dem dieser Code gerade laeuft

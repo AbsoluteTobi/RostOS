@@ -3,6 +3,10 @@
 set -euo pipefail
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="${1:-/home/claude/rostos-gh}"
+# Mit hinterlegtem Schluessel nimmt RostOS nur signierte Updates an: unsigniert gar nicht erst veroeffentlichen
+if [ -s "$SRC/update-schluessel.pub" ]; then
+  python3 "$SRC/tools/signieren.py" pruefen "$SRC/build/update.txt" "$SRC/update-schluessel.pub" "$SRC/build/rostos-update.bin"
+fi
 cd "$REPO"
 git fetch --depth 1 origin updates 2>/dev/null || true
 git checkout -q --orphan updates-neu

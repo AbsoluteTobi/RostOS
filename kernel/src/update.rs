@@ -6,7 +6,10 @@
 //!
 //! Sicherheit: Download nur per HTTPS (Zertifikat wird geprueft), danach Groesse,
 //! SHA-256-Pruefsumme und Aufbau kontrollieren. Erst dann wird geschrieben; der
-//! Bootsektor zuletzt. Die Datenpartition (RostFS) wird nie angefasst.
+//! Bootsektor zuletzt. Ist beim Bauen ein Schluessel hinterlegt (update-schluessel.pub, siehe
+//! tools/schluessel.sh), werden nur Updates mit gueltiger Ed25519-Signatur des Besitzers
+//! angenommen; wer nur das GitHub-Konto kapert, kann dann nichts unterschieben. Aeltere Versionen
+//! werden nie angenommen. Bootsektor: Die Datenpartition (RostFS) wird nie angefasst.
 
 extern crate alloc;
 
@@ -18,6 +21,29 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use sha2::{Digest, Sha256};
+
+/// Oeffentlicher Schluessel des Besitzers (64 Hex-Zeichen), beim Bauen aus update-schluessel.pub
+fn owner_key() -> Option<ed25519_dalek::VerifyingKey> {
+    ed25519_dalek::VerifyingKey::from_bytes(&hex::<32>(option_env!("ROSTOS_UPDATE_KEY")?)?).ok()
+}
+/// Nimmt dieses System nur signierte Updates an?
+pub fn signed_only() -> bool { option_env!("ROSTOS_UPDATE_KEY").map_or(false, |k| !k.trim().is_empty()) }
+
+/// Text, der signiert wird: update.txt ohne die Zeile `sig=`
+fn signed_text(t: &str) -> String {
+    let mut o = String::from("RostOS-Update\n");
+    for l in t.lines().filter(|l| !l.starts_with("sig=")) { o.push_str(l.trim_end()); o.push('\n'); }
+    o
+}
+
+/// Signatur der Beschreibung pruefen (sie enthaelt Build-Nummer, Groesse und SHA-256 des Pakets)
+fn check_signature(t: &str) -> Result<(), &'static str> {
+    if !signed_only() { return Ok(()); }
+    let key = owner_key().ok_or("Hinterlegter Update-Schlüssel ist ungültig")?;
+    let sig = t.lines().find_map(|l| l.strip_prefix("sig=")).and_then(hex::<64>).ok_or("Update ist nicht signiert – abgelehnt")?;
+    key.verify_strict(signed_text(t).as_bytes(), &ed25519_dalek::Signature::from_bytes(&sig))
+        .map_err(|_| "Signatur des Updates ist falsch – abgelehnt")
+}
 
 /// Build-Nummer dieser Version (JJJJMMTTHHMM, beim Bauen gesetzt)
 pub fn build() -> u64 {
@@ -89,11 +115,11 @@ fn base_url() -> String {
     else { format!("https://raw.githubusercontent.com/{}/updates/", r) }
 }
 
-fn hex32(s: &str) -> Option<[u8; 32]> {
+fn hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     let s = s.trim();
-    if s.len() != 64 { return None; }
-    let mut o = [0u8; 32];
-    for i in 0..32 { o[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?; }
+    if s.len() != N * 2 || !s.is_ascii() { return None; }
+    let mut o = [0u8; N];
+    for i in 0..N { o[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?; }
     Some(o)
 }
 
@@ -105,7 +131,7 @@ fn parse_info(t: &str) -> Option<Info> {
             "build" => build = v.trim().parse().ok()?,
             "name" => name = v.trim().to_string(),
             "size" => size = v.trim().parse().ok()?,
-            "sha256" => sha = hex32(v),
+            "sha256" => sha = hex::<32>(v),
             "notes" => notes = v.trim().to_string(),
             _ => {}
         }
@@ -120,6 +146,8 @@ pub fn start_check() {
     crate::sched::spawn_ex("update-suche", check_task, true, crate::sched::PRIO_BACKGROUND);
 }
 
+fn forget() { crate::arch::without_interrupts(|| unsafe { *core::ptr::addr_of_mut!(INFO) = None }); }
+
 fn check_task() {
     if !crate::net::has_ip() { set(FAILED, "Keine Internetverbindung (keine IP-Adresse)", 0); return; }
     match crate::http::fetch(&(base_url() + "update.txt")) {
@@ -129,6 +157,7 @@ fn check_task() {
         Ok(r) => match core::str::from_utf8(&r.body).ok().and_then(parse_info) {
             None => set(FAILED, "Update-Beschreibung ist unlesbar", 0),
             Some(i) => {
+                if let Err(e) = check_signature(core::str::from_utf8(&r.body).unwrap_or("")) { forget(); set(FAILED, e, 0); return; }
                 let newer = i.build > build();
                 let name = i.name.clone();
                 crate::arch::without_interrupts(|| unsafe { *core::ptr::addr_of_mut!(INFO) = Some(i) });
@@ -252,6 +281,8 @@ pub fn start_install() {
 
 fn install_task() {
     let Some(info) = info() else { set(FAILED, "Erst nach Updates suchen", 0); return };
+    // Nie zurueck auf eine aeltere Version: so liessen sich laengst geschlossene Luecken wieder oeffnen
+    if info.build < build() { set(FAILED, "Dieses Update ist älter als das laufende System – abgelehnt", 0); return; }
     let mb = info.size / (1024 * 1024);
     set(DOWNLOADING, &format!("Lade {} herunter ({} MB) …", info.name, mb.max(1)), 50);
     let body = match crate::http::fetch(&(base_url() + "rostos-update.bin")) {
@@ -264,6 +295,7 @@ fn install_task() {
     let hash: [u8; 32] = Sha256::digest(&body).into();
     if hash != info.sha256 { set(FAILED, "Prüfsumme stimmt nicht – Update verworfen", 0); return; }
     let pkg = match parse_pkg(&body) { Ok(p) => p, Err(e) => { set(FAILED, e, 0); return; } };
+    if u64::from_le_bytes(body[8..16].try_into().unwrap()) != info.build { set(FAILED, "Build-Nummer im Paket passt nicht – Update verworfen", 0); return; }
     let ts = targets();
     if ts.is_empty() {
         set(FAILED, "Kein RostOS-Laufwerk gefunden (Stick eingesteckt?)", 0);

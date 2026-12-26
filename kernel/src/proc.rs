@@ -329,6 +329,9 @@ pub(crate) fn register_linux_thread(name: &str, leader: u32, cr3: u64, frame: &F
     Some(id)
 }
 
+/// Gehoert dieser Adressraum noch einem lebenden Programm? (Aufrufer haelt LOCK)
+pub(crate) fn cr3_live(cr3: u64) -> bool { procs().iter().any(|p| p.cr3 == cr3 && !p.released) }
+
 /// Lebende Threads eines Prozesses
 /// Alle Tasks, die den Speicher dieses Prozesses mitbenutzen (Threads, vfork-Kinder)
 pub(crate) fn threads_of(leader: u32) -> Vec<u32> {
@@ -404,8 +407,7 @@ pub(crate) fn user_ok(p: &Proc, ptr: u64, len: u64) -> bool {
 
 fn user_str(p: &Proc, ptr: u64, len: u64, max: u64) -> Option<String> {
     if len > max || !user_ok(p, ptr, len) { return None; }
-    let b = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
-    core::str::from_utf8(b).ok().map(String::from)
+    String::from_utf8(crate::linux::get_bytes(p.cr3, ptr, len as usize)?).ok()
 }
 
 const ERR: u64 = u64::MAX;
@@ -464,7 +466,7 @@ pub fn syscall(f: &mut Frame) {
                     let path = user_str(p, a, b, 255)?;
                     if !user_ok(p, c, d) || d > 16 * 1024 * 1024 { return None; }
                     let data = if f.rax == 6 {
-                        unsafe { core::slice::from_raw_parts(c as *const u8, d as usize) }.to_vec()
+                        crate::linux::get_bytes(p.cr3, c, d as usize)?
                     } else { Vec::new() };
                     Some(Req { pid: id, cr3: p.cr3, write: f.rax == 6, path, buf: c, len: d, data, linux: None })
                 })
@@ -491,7 +493,7 @@ pub fn syscall(f: &mut Frame) {
             f.rax = ERR;
             if let Some(p) = find(id) {
                 let pptr = b;
-                window_present(a as u32, id, |w, h| user_ok(p, pptr, w as u64 * h as u64 * 4), pptr);
+                window_present(a as u32, id, |w, h| user_ok(p, pptr, w as u64 * h as u64 * 4), p.cr3, pptr);
                 f.rax = 0;
             }
         }
@@ -502,8 +504,9 @@ pub fn syscall(f: &mut Frame) {
                 if user_ok(p, b, 16) {
                     f.rax = match window_event(a as u32, id) {
                         Some(ev) => {
-                            unsafe { core::ptr::copy_nonoverlapping(ev.as_ptr(), b as *mut u32, 4) };
-                            1
+                            let mut e = [0u8; 16];
+                            for (k, x) in ev.iter().enumerate() { e[k * 4..k * 4 + 4].copy_from_slice(&x.to_le_bytes()); }
+                            memory::write_user(p.cr3, b, &e) as u64
                         }
                         None => 0,
                     };
@@ -526,6 +529,21 @@ pub fn syscall(f: &mut Frame) {
 }
 
 // ------------------------------------------------------------------ Dateidienst
+
+/// In den Speicher eines Programms schreiben, das gerade auf einen Kernel-Task wartet. Es kann
+/// inzwischen beendet sein (anderer Thread, Signal): dann gehoeren die Seiten schon jemand
+/// anderem. Deshalb unter der Sperre pruefen UND schreiben, in Stuecken, damit die Sperre kurz bleibt.
+pub(crate) fn write_alive(pid: u32, cr3: u64, va: u64, data: &[u8]) -> bool {
+    let mut o = 0;
+    while o < data.len() {
+        let n = (data.len() - o).min(64 * 1024);
+        let _g = LOCK.lock();
+        if !find(pid).map_or(false, |p| p.cr3 == cr3 && !p.released) { return false; }
+        if !memory::write_user(cr3, va + o as u64, &data[o..o + n]) { return false; }
+        o += n;
+    }
+    true
+}
 
 pub(crate) struct Req {
     pub(crate) pid: u32,
@@ -582,14 +600,7 @@ fn service() {
             match crate::fs::read(&r.path) {
                 Ok(data) => {
                     let n = data.len().min(r.len as usize);
-                    // In den Speicher des Programms schreiben: kurz dessen Adressraum benutzen.
-                    // Lebt es noch? (sonst ist der Adressraum schon frei)
-                    let alive = { let _g = LOCK.lock(); find(r.pid).map_or(false, |p| p.cr3 == r.cr3 && !p.released) };
-                    if alive && sched::is_alive(r.pid) {
-                        sched::set_current_cr3(r.cr3);
-                        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), r.buf as *mut u8, n) };
-                        sched::set_current_cr3(0);
-                    }
+                    write_alive(r.pid, r.cr3, r.buf, &data[..n]);
                     n as u64
                 }
                 Err(_) => ERR,
@@ -628,11 +639,13 @@ fn window_open(pid: u32, w: u32, h: u32, title: String) -> u32 {
     id
 }
 
-fn window_present(id: u32, pid: u32, ok: impl Fn(u32, u32) -> bool, ptr: u64) {
+fn window_present(id: u32, pid: u32, ok: impl Fn(u32, u32) -> bool, cr3: u64, ptr: u64) {
     let _g = WLOCK.lock();
     if let Some(w) = wins().iter_mut().find(|w| w.id == id && w.pid == pid) {
         if ok(w.w, w.h) {
-            unsafe { core::ptr::copy_nonoverlapping(ptr as *const u32, w.px.as_mut_ptr(), w.px.len()) };
+            // ueber die physischen Seiten: der Kernel greift nie direkt auf Programmspeicher zu (SMAP)
+            let dst = unsafe { core::slice::from_raw_parts_mut(w.px.as_mut_ptr() as *mut u8, w.px.len() * 4) };
+            memory::read_user(cr3, ptr, dst);
         }
     }
 }

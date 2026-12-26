@@ -1,0 +1,18 @@
+[package]
+name = "rostos-fuzz"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+zune-png = { version = "0.4", default-features = false }
+zune-jpeg = { version = "0.4", default-features = false }
+zune-core = { version = "0.4", default-features = false }
+libm = "0.2"
+lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-encode", "safe-decode", "checked-decode"] }
+
+[profile.release]
+opt-level = 2
+debug = 1
+
+[workspace]

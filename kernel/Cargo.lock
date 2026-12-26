@@ -708,6 +708,7 @@ dependencies = [
 name = "rostos-kernel"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "font8x8",
  "fontdue",
  "libm",

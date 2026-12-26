@@ -32,14 +32,17 @@ pub fn parse_ip(s: &str) -> Option<Ip> {
 
 fn checksum(data: &[u8], initial: u32) -> u16 {
     let mut sum = initial;
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < data.len() { sum += (data[i] as u32) << 8; }
+    let mut it = data.chunks_exact(2);
+    for c in &mut it { sum += u16::from_be_bytes([c[0], c[1]]) as u32; }
+    if let [b] = it.remainder() { sum += (*b as u32) << 8; }
     while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16); }
     !(sum as u16)
+}
+
+fn random_u32() -> u32 {
+    let mut b = [0u8; 4];
+    crate::libc_shim::fill_random(&mut b);
+    u32::from_le_bytes(b)
 }
 
 fn pseudo_sum(src: Ip, dst: Ip, proto: u8, len: usize) -> u32 {
@@ -69,9 +72,32 @@ struct Tcp {
     peer_closed: bool,          // Gegenseite hat FIN geschickt
     reset: bool,
     fin_sent: bool,             // wir haben schon FIN geschickt (shutdown)
+    born: u64,                  // Beginn (halb offene Verbindungen verfallen)
 }
 
 const RX_CAP: usize = 8 * 1024 * 1024;
+const FLOWS_MAX: usize = 512;
+const FLOW_MS: u64 = 180_000;
+
+/// Firewall: von aussen erreichbar sind nur Ports, die der Besitzer freigegeben hat (Terminal:
+/// `freigabe`). Programme duerfen weiter auf Ports hoeren, erreichbar sind sie dann nur vom
+/// eigenen Rechner. Gilt bis zum Neustart.
+static OPEN_PORTS: crate::sync::SpinLock = crate::sync::SpinLock::new();
+static mut OPEN: Vec<u16> = Vec::new();
+/// abgewiesene Pakete (Firewall, gefaelschte Absender, kaputte Pruefsummen)
+pub static BLOCKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static BAD_SUM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static SPOOFED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn open_ports() -> Vec<u16> { let _g = OPEN_PORTS.lock(); unsafe { (*core::ptr::addr_of!(OPEN)).clone() } }
+pub fn port_open(p: u16) -> bool { let _g = OPEN_PORTS.lock(); unsafe { (*core::ptr::addr_of!(OPEN)).contains(&p) } }
+pub fn set_port_open(p: u16, on: bool) {
+    let _g = OPEN_PORTS.lock();
+    let v = unsafe { &mut *core::ptr::addr_of_mut!(OPEN) };
+    v.retain(|&x| x != p);
+    if on && v.len() < 64 { v.push(p); }
+}
+fn count(c: &core::sync::atomic::AtomicU64) { c.fetch_add(1, Ordering::Relaxed); }
 
 pub struct Net {
     nic: Nic,
@@ -92,6 +118,11 @@ pub struct Net {
     lo: alloc::collections::VecDeque<(Ip, Vec<u8>)>,
     frame: [u8; FRAME_BUF],
     ip_id: u16,
+    /// UDP: wen haben wir angesprochen? Nur von dort kommen Antworten herein. (Port, Ziel, Zielport, zuletzt)
+    flows: Vec<(u16, Ip, u16, u64)>,
+    /// Begrenzung fuer Ping-Antworten und Rueckfragen: (Sekunde, Anzahl)
+    rate: (u64, u32),
+    last_clean: u64,
 }
 
 static LOCK: AtomicBool = AtomicBool::new(false);
@@ -123,7 +154,7 @@ pub fn install(nic: Nic) {
             nic, spare: Vec::new(),
             ip: [0; 4], mask: [0; 4], gateway: [0; 4], dns: [0; 4],
             arp: Vec::new(), udp_in: Vec::new(), ping_reply: None, tcps: Vec::new(), listeners: Vec::new(), next_handle: 40000, lo: alloc::collections::VecDeque::new(),
-            frame: [0; FRAME_BUF], ip_id: 1,
+            frame: [0; FRAME_BUF], ip_id: random_u32() as u16, flows: Vec::new(), rate: (0, 0), last_clean: 0,
         });
     }
 }
@@ -283,9 +314,37 @@ impl Net {
     /// Empfangene Pakete nach Art (fuer das Protokoll): ARP, IPv4, DHCP-Antworten, Sonstige
     pub fn rx_counts(&self) -> [u64; 4] { unsafe { RX_COUNTS } }
 
+    /// Hoechstens 100 unaufgeforderte Antworten pro Sekunde (sonst waeren wir ein Verstaerker)
+    fn may_answer(&mut self) -> bool {
+        let s = ticks() / 1000;
+        if self.rate.0 != s { self.rate = (s, 0); }
+        self.rate.1 += 1;
+        self.rate.1 <= 100
+    }
+
+    /// Ausgehendes UDP merken, damit die Antwort durch die Firewall darf
+    fn note_flow(&mut self, lport: u16, ip: Ip, rport: u16) {
+        let now = ticks();
+        if let Some(f) = self.flows.iter_mut().find(|f| f.0 == lport && f.1 == ip && f.2 == rport) { f.3 = now; return; }
+        if self.flows.len() >= FLOWS_MAX {
+            if let Some(k) = (0..self.flows.len()).min_by_key(|&k| self.flows[k].3) { self.flows.swap_remove(k); }
+        }
+        self.flows.push((lport, ip, rport, now));
+    }
+
+    /// Einmal pro Sekunde: halb offene Verbindungen und alte UDP-Merker verwerfen
+    fn cleanup(&mut self) {
+        let now = ticks();
+        if now < self.last_clean + 1000 { return; }
+        self.last_clean = now;
+        self.tcps.retain(|t| t.state != TcpState::SynRecv || now < t.born + 10_000);
+        self.flows.retain(|f| now < f.3 + FLOW_MS);
+    }
+
     fn is_local(&self, ip: Ip) -> bool { ip[0] == 127 || (ip == self.ip && ip != [0; 4]) }
 
     pub fn poll(&mut self) {
+        self.cleanup();
         // Verbindungen zum eigenen Rechner
         for _ in 0..512 {
             let Some((src, seg)) = self.lo.pop_front() else { break };
@@ -322,25 +381,46 @@ impl Net {
                 let smac: [u8; 6] = p[8..14].try_into().unwrap();
                 let sip: Ip = p[14..18].try_into().unwrap();
                 let tip: Ip = p[24..28].try_into().unwrap();
-                if sip != [0; 4] {
+                if p[0..6] != [0, 1, 8, 0, 6, 4] || smac[0] & 1 != 0 { return; }
+                // Nur Nachbarn aus dem eigenen Netz, und nur, wenn die Meldung uns betrifft.
+                // Niemand darf behaupten, er sei wir.
+                let near = self.ip != [0; 4] && (0..4).all(|i| sip[i] & self.mask[i] == self.ip[i] & self.mask[i]);
+                if near && sip != self.ip && tip == self.ip {
                     if let Some(e) = self.arp.iter_mut().find(|(i, _)| *i == sip) { e.1 = smac; }
-                    else if self.arp.len() < 64 { self.arp.push((sip, smac)); }
+                    else {
+                        // Tabelle voll: aeltesten Eintrag ersetzen, aber nie das Gateway
+                        if self.arp.len() >= 256 {
+                            let gw = self.gateway;
+                            if let Some(k) = self.arp.iter().position(|e| e.0 != gw) { self.arp.remove(k); }
+                        }
+                        self.arp.push((sip, smac));
+                    }
                 }
-                if op == 1 && tip == self.ip && self.ip != [0; 4] {
+                if op == 1 && tip == self.ip && self.ip != [0; 4] && self.may_answer() {
                     self.arp_send(2, smac, sip);
                 }
             }
             0x0800 if p.len() >= 20 => {
                 let ihl = ((p[0] & 0xF) as usize) * 4;
                 let total = (u16::from_be_bytes([p[2], p[3]]) as usize).min(p.len());
-                if ihl < 20 || total < ihl { return; }
+                if p[0] >> 4 != 4 || ihl < 20 || total < ihl { return; }
+                if checksum(&p[..ihl], 0) != 0 { count(&BAD_SUM); return; }
+                // Bruchstuecke setzen wir nicht zusammen: ein Teil darf nie als ganzes Paket gelten
+                if u16::from_be_bytes([p[6], p[7]]) & 0x3FFF != 0 { return; }
                 let proto = p[9];
                 let src: Ip = p[12..16].try_into().unwrap();
                 let smac: [u8; 6] = f[6..12].try_into().unwrap();
                 let data = &p[ihl..total];
+                let dst: Ip = p[16..20].try_into().unwrap();
+                // Von aussen kann nichts kommen, was angeblich von uns selbst stammt
+                if self.is_local(src) || src[0] >= 224 { count(&SPOOFED); return; }
+                let me = self.ip != [0; 4] && dst == self.ip;
+                let sum_ok = |n: usize| checksum(&data[..n], pseudo_sum(src, dst, proto, n)) == 0;
                 match proto {
                     1 if data.len() >= 8 => {
+                        if !me || checksum(data, 0) != 0 { return; }
                         if data[0] == 8 {
+                            if !self.may_answer() { return; }
                             // Ping beantworten
                             let mut r = data.to_vec();
                             r[0] = 0;
@@ -358,6 +438,11 @@ impl Net {
                         let sp = u16::from_be_bytes([data[0], data[1]]);
                         let dp = u16::from_be_bytes([data[2], data[3]]);
                         let ul = (u16::from_be_bytes([data[4], data[5]]) as usize).min(data.len());
+                        if ul < 8 { return; }
+                        if data[6..8] != [0, 0] && !sum_ok(ul) { count(&BAD_SUM); return; }
+                        // Nur Antworten auf eigene Anfragen (oder freigegebene Ports); DHCP prueft selbst
+                        let known = me && self.flows.iter().any(|f| f.0 == dp && f.1 == src && f.2 == sp);
+                        if !known && dp != 68 && !(me && port_open(dp)) { count(&BLOCKED); return; }
                         // Rauschen im LAN (mDNS, SSDP, NetBIOS, LLMNR, WS-Discovery) gar nicht erst
                         // aufheben; bei voller Warteschlange die aelteste Meldung verwerfen, damit
                         // Antworten (DHCP, DNS) nie verloren gehen.
@@ -367,7 +452,10 @@ impl Net {
                             RX_SEQ.fetch_add(1, Ordering::Release);
                         }
                     }
-                    6 if data.len() >= 20 => self.tcp_in(src, data),
+                    6 if data.len() >= 20 && me => {
+                        if !sum_ok(data.len()) { count(&BAD_SUM); return; }
+                        self.tcp_in(src, data)
+                    }
                     _ => {}
                 }
             }
@@ -387,19 +475,21 @@ impl Net {
         let ack = u32::from_be_bytes([s[8], s[9], s[10], s[11]]);
         let off = ((s[12] >> 4) as usize) * 4;
         let flags = s[13];
-        if off > s.len() { return; }
+        if off < 20 || off > s.len() { return; }
         let payload = &s[off..];
         let Some(i) = self.tcps.iter().position(|t| t.local_port == dp && t.remote_port == sp && t.remote == src) else {
             // neue Verbindung zu einem Server-Port: SYN annehmen, SYN-ACK schicken
             if flags & 0x17 == 0x02 && self.listeners.iter().any(|l| l.0 == dp) {
+                // Firewall: von aussen nur auf freigegebene Ports
+                if !self.is_local(src) && !port_open(dp) { count(&BLOCKED); return; }
                 let pending = self.tcps.iter().filter(|t| t.local_port == dp && t.state == TcpState::SynRecv).count();
                 if pending >= 64 || self.tcps.len() >= 1024 { return; }
                 let h = self.new_handle();
-                let isn = crate::arch::rdtsc() as u32;
+                let isn = random_u32(); // nicht vorhersagbar: sonst liessen sich Verbindungen faelschen
                 self.tcps.push(Tcp {
                     handle: h, state: TcpState::SynRecv, local_port: dp, remote: src, remote_port: sp,
                     snd_nxt: isn, snd_una: isn, rcv_nxt: seq.wrapping_add(1), rx: alloc::collections::VecDeque::new(),
-                    ooo: Vec::new(), peer_closed: false, reset: false, fin_sent: false,
+                    ooo: Vec::new(), peer_closed: false, reset: false, fin_sent: false, born: ticks(),
                 });
                 let k = self.tcps.len() - 1;
                 self.tcp_send(k, 0x12, &[], None);
@@ -415,10 +505,21 @@ impl Net {
         };
         let t = &mut self.tcps[i];
         if flags & 0x04 != 0 {
-            t.reset = true;
-            t.state = TcpState::Closed;
+            // Abbruch nur mit genau passender Nummer glauben (RFC 5961), sonst koennte jeder mit
+            // geratenen Paketen fremde Verbindungen kappen
+            let ok = match t.state {
+                TcpState::SynSent => flags & 0x10 != 0 && ack == t.snd_nxt,
+                _ => seq == t.rcv_nxt,
+            };
+            if ok {
+                t.reset = true;
+                t.state = TcpState::Closed;
+            } else if t.state == TcpState::Established && seq.wrapping_sub(t.rcv_nxt) < RX_CAP as u32 && self.may_answer() {
+                self.tcp_send(i, 0x10, &[], None); // echte Gegenstelle antwortet darauf mit der richtigen Nummer
+            }
             return;
         }
+        if t.state == TcpState::Closed { return; }
         if t.state == TcpState::SynRecv {
             if flags & 0x02 != 0 {
                 // SYN wiederholt: SYN-ACK noch einmal
@@ -442,7 +543,12 @@ impl Net {
                 need_ack = true;
             }
         } else {
-            if flags & 0x10 != 0 && ack.wrapping_sub(t.snd_una) as i32 > 0 && t.snd_nxt.wrapping_sub(ack) as i32 >= 0 {
+            // Ohne glaubwuerdige Bestaetigungsnummer keine Daten annehmen (blindes Einschleusen, RFC 5961)
+            if flags & 0x12 != 0x10 || t.snd_nxt.wrapping_sub(ack) as i32 > 1 << 24 || (ack.wrapping_sub(t.snd_nxt) as i32) > 0 {
+                if flags & 0x02 != 0 && self.may_answer() { self.tcp_send(i, 0x10, &[], None); }
+                return;
+            }
+            if ack.wrapping_sub(t.snd_una) as i32 > 0 && t.snd_nxt.wrapping_sub(ack) as i32 >= 0 {
                 t.snd_una = ack;
             }
             let fin = flags & 0x01 != 0;
@@ -476,7 +582,7 @@ impl Net {
                         let r = t.rcv_nxt;
                         t.ooo.retain(|(q, _)| q.wrapping_sub(r) as i32 > 0);
                     }
-                } else if (sq.wrapping_sub(t.rcv_nxt) as i32) > 0 && !data.is_empty() && t.ooo.len() < 128 {
+                } else if sq.wrapping_sub(t.rcv_nxt) < RX_CAP as u32 && !data.is_empty() && t.ooo.len() < 128 {
                     if !t.ooo.iter().any(|(q, _)| *q == sq) { t.ooo.push((sq, data.to_vec())); }
                 }
             }
@@ -515,17 +621,21 @@ fn resolve(ip: Ip) -> Option<[u8; 6]> {
 pub fn udp_send(src_port: u16, dst: Ip, dst_port: u16, data: &[u8]) -> bool {
     let Some(mac) = resolve(dst) else { return false };
     with(|n| {
+        n.note_flow(src_port, dst, dst_port);
         let pkt = n.udp_packet(src_port, dst, dst_port, data);
         n.ip_send_to(mac, dst, 17, &pkt);
     });
     true
 }
 
-fn udp_recv(port: u16, ms: u64) -> Option<(Ip, Vec<u8>)> {
+/// Antwort abwarten, die `ok` (Absender, dessen Port, Inhalt) akzeptiert; alles andere auf dem Port verwerfen
+fn udp_recv(port: u16, ms: u64, ok: impl Fn(Ip, u16, &[u8]) -> bool) -> Option<Vec<u8>> {
     wait(ms, |n| {
-        let i = n.udp_in.iter().position(|p| p.0 == port)?;
-        let (_, ip, _, d) = n.udp_in.remove(i);
-        Some((ip, d))
+        while let Some(i) = n.udp_in.iter().position(|p| p.0 == port) {
+            let (_, ip, sp, d) = n.udp_in.remove(i);
+            if ok(ip, sp, &d) { return Some(d); }
+        }
+        None
     })
 }
 
@@ -537,7 +647,7 @@ fn nlog(s: String) { crate::klog::log(&alloc::format!("Netz: {}", s)); }
 
 pub fn dhcp() -> Result<u32, &'static str> {
     let mac = with(|n| n.nic.mac()).ok_or("Keine Netzwerkkarte")?;
-    let xid = (crate::arch::rdtsc() as u32) ^ 0x524F_5354;
+    let xid = random_u32();
     let build = |kind: u8, req: Option<(Ip, Ip)>| -> Vec<u8> {
         let mut m = vec![0u8; 240];
         m[0] = 1; m[1] = 1; m[2] = 6;
@@ -557,6 +667,7 @@ pub fn dhcp() -> Result<u32, &'static str> {
     let parse = |d: &[u8]| -> Option<(u8, Ip, Ip, Ip, Ip, Ip, u32)> {
         if d.len() < 240 || d[0] != 2 || d[4..8] != xid.to_be_bytes() { return None; }
         let yiaddr: Ip = d[16..20].try_into().ok()?;
+        if d[28..34] != mac || yiaddr[0] == 0 && d.get(240..243) != Some(&[53, 1, 6]) || yiaddr[0] == 127 || yiaddr[0] >= 224 { return None; }
         let (mut kind, mut mask, mut router, mut dns, mut server, mut lease) = (0, [255, 255, 255, 0], [0; 4], [0; 4], [0; 4], 86400u32);
         let mut i = 240;
         while i + 1 < d.len() && d[i] != 255 {
@@ -651,7 +762,9 @@ pub fn dns(name: &str) -> Result<Ip, &'static str> {
     if let Some(ip) = parse_ip(name) { return Ok(ip); }
     let server = with(|n| n.dns).ok_or("Kein Netzwerk")?;
     if server == [0; 4] { return Err("Kein DNS-Server (keine IP-Adresse)"); }
-    let id = (crate::arch::rdtsc() & 0xFFFF) as u16;
+    // Kennung UND Port zufaellig: sonst koennte jemand die Antwort erraten und falsche Adressen unterschieben
+    let rnd = random_u32();
+    let id = rnd as u16;
     let mut q = Vec::new();
     q.extend_from_slice(&id.to_be_bytes());
     q.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
@@ -661,20 +774,16 @@ pub fn dns(name: &str) -> Result<Ip, &'static str> {
         q.extend_from_slice(label.as_bytes());
     }
     q.extend_from_slice(&[0, 0, 1, 0, 1]);
-    let port = 50000 + (id % 10000);
+    let port = 49152 + ((rnd >> 16) % 16000) as u16;
+    let question = q[12..].to_vec();
     for _ in 0..2 {
         if !udp_send(port, server, 53, &q) { return Err("DNS-Server nicht erreichbar"); }
-        let Some((_, r)) = udp_recv(port, 2000) else { continue };
-        if r.len() < 12 || r[0..2] != id.to_be_bytes() { continue; }
+        let Some(r) = udp_recv(port, 2000, |ip, sp, r| ip == server && sp == 53 && r.len() >= 12 + question.len()
+            && r[0..2] == id.to_be_bytes() && r[2] & 0x80 != 0 && r[4..6] == [0, 1] && r[12..12 + question.len()].eq_ignore_ascii_case(&question)) else { continue };
         if r[3] & 0x0F == 3 { return Err("Name nicht gefunden"); }
         let an = u16::from_be_bytes([r[6], r[7]]);
         // Frage ueberspringen
-        let mut i = 12;
-        while i < r.len() && r[i] != 0 {
-            if r[i] & 0xC0 == 0xC0 { i += 1; break; }
-            i += r[i] as usize + 1;
-        }
-        i += 5;
+        let mut i = 12 + question.len();
         for _ in 0..an {
             if i >= r.len() { break; }
             // Name (meist komprimiert)
@@ -706,13 +815,14 @@ pub struct TcpConn {
 impl TcpConn {
     pub fn connect(dst: Ip, port: u16) -> Result<TcpConn, &'static str> {
         if !with(|n| n.is_local(dst)).unwrap_or(false) { resolve(dst).ok_or("Ziel nicht erreichbar")?; }
-        let isn = crate::arch::rdtsc() as u32;
+        let isn = random_u32();
+        let first = 49152 + (random_u32() % 15800) as u16;
         let local_port = with(|n| {
-            let mut p = 49152 + (crate::arch::rdtsc() % 16000) as u16;
+            let mut p = first;
             while n.tcp_find(p).is_some() { p = if p >= 65000 { 49152 } else { p + 1 }; }
             n.tcps.push(Tcp {
                 handle: p, state: TcpState::SynSent, local_port: p, remote: dst, remote_port: port,
-                snd_nxt: isn, snd_una: isn, rcv_nxt: 0, rx: alloc::collections::VecDeque::new(), ooo: Vec::new(), peer_closed: false, reset: false, fin_sent: false,
+                snd_nxt: isn, snd_una: isn, rcv_nxt: 0, rx: alloc::collections::VecDeque::new(), ooo: Vec::new(), peer_closed: false, reset: false, fin_sent: false, born: ticks(),
             });
             p
         }).ok_or("Kein Netzwerk")?;

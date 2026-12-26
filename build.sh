@@ -13,6 +13,8 @@ ROOT="$PWD"
 mkdir -p build
 # Build-Nummer (fuer den Updater): JJJJMMTTHHMM
 export ROSTOS_BUILD="${ROSTOS_BUILD:-$(date +%Y%m%d%H%M)}"
+# Oeffentlicher Schluessel fuer signierte Updates (tools/schluessel.sh); ohne Datei wird nicht geprueft
+export ROSTOS_UPDATE_KEY="${ROSTOS_UPDATE_KEY-$(cat update-schluessel.pub 2>/dev/null || true)}"
 ROSTOS_NAME="${ROSTOS_NAME:-RostOS 0.9}"
 ROSTOS_NOTES="${ROSTOS_NOTES:-Neue Version}"
 
@@ -63,6 +65,8 @@ gcc -O2 -s -w -o build/linux/grosstest linux-apps/grosstest.c
 gcc -O2 -s -w -o build/linux/sigtest linux-apps/sigtest.c
 gcc -O2 -s -w -o build/linux/fdtest linux-apps/fdtest.c
 gcc -O2 -s -w -o build/linux/ofentest linux-apps/ofentest.c
+gcc -O2 -s -o build/linux/kaefig linux-apps/kaefig.c
+gcc -O2 -s -w -o build/linux/kaefigtest linux-apps/kaefigtest.c
 L=/lib/x86_64-linux-gnu
 # Linux-Werkzeuge aus dem Build-System (Ubuntu): Bash + GNU Coreutils (GPL) und ihre Bibliotheken
 TOOLS="bash ls cat mkdir rm cp mv uname date wc head tail grep env touch seq sleep whoami id basename dirname tr cut uniq du df stat find sort tee printf expr sha256sum md5sum base64 nproc factor xargs yes true false rev echo pwd chmod ln nl od fold paste realpath readlink sha1sum sha512sum shuf tac truncate cksum sed gzip tar curl wget weston-simple-shm weston-terminal weston-image weston-flower weston-smoke weston-clickdot weston-editor nc Xwayland xeyes xclock xterm xkbcomp twm zstd unzip bzip2 sync"
@@ -100,6 +104,8 @@ python3 tools/mkpaket.py build/paket.bin \
   build/linux/sigtest=/bin/sigtest \
   build/linux/fdtest=/bin/fdtest \
   build/linux/ofentest=/bin/ofentest \
+  build/linux/kaefig=/bin/kaefig \
+  build/linux/kaefigtest=/bin/kaefigtest \
   linux-apps/willkommen.sh=/bin/willkommen \
   linux-apps/x11.sh=/bin/x11 \
   linux-apps/teiltest.sh=/bin/teiltest \

@@ -229,6 +229,10 @@ isr_common:
     fxsave64 [rsp]
     mov rdi, rsp
     cld
+    ; AC loeschen: sonst koennte ein Programm den Zugriffsschutz SMAP fuer den Kernel ausschalten
+    pushfq
+    and dword [rsp], ~(1 << 18)
+    popfq
     call isr_dispatch
     fxrstor64 [rsp]
     add rsp, 512

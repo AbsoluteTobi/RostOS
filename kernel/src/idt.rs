@@ -43,7 +43,11 @@ struct Gate {
 }
 
 const MISSING: Gate = Gate { off_lo: 0, sel: 0, ist: 0, attr: 0, off_mid: 0, off_hi: 0, _zero: 0 };
-static mut IDT: [Gate; 256] = [MISSING; 256];
+/// Eigene Seite: wird nach dem Start schreibgeschuetzt (memory::protect_kernel)
+#[repr(C, align(4096))]
+struct IdtPage([Gate; 256]);
+static mut IDT: IdtPage = IdtPage([MISSING; 256]);
+pub fn table_addr() -> u64 { addr_of!(IDT) as u64 }
 
 extern "C" {
     static isr_table: [u64; 52];
@@ -76,7 +80,7 @@ unsafe fn set_gate_dpl(v: usize, handler: u64, ist: u8, attr: u8) {
         off_hi: (handler >> 32) as u32,
         _zero: 0,
     };
-    (*addr_of_mut!(IDT))[v] = g;
+    (*addr_of_mut!(IDT)).0[v] = g;
 }
 
 pub unsafe fn init() {

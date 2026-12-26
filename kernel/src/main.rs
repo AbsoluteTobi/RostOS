@@ -38,6 +38,7 @@ mod desktop;
 mod mouse;
 mod rtc;
 mod sched;
+mod security;
 mod services;
 mod smp;
 mod sync;

@@ -284,6 +284,8 @@ pub struct State {
     shm_maps: Vec<usize>,
     /// riesige Reservierungen ohne Zugriffsrecht (Start, Laenge): Seiten entstehen erst bei mprotect
     big: Vec<(u64, u64)>,
+    /// Kaefig: gilt auch fuer alle Kinder und laesst sich nie wieder ablegen
+    cage: Option<Arc<Cage>>,
 }
 
 impl Drop for State {
@@ -299,7 +301,7 @@ impl State {
             fds: vec![Some(OpenFile::std(Kind::Stdin)), Some(OpenFile::std(Kind::Stdout)), Some(OpenFile::std(Kind::Stderr))],
             brk_start: brk, brk, mmap_next, free_ranges: Vec::new(), free_pending: Vec::new(), cwd: String::from("/"), exe: String::from(exe), warned: Vec::new(),
             session: 0, pgid: 0, parent: 0, children: Vec::new(), exited: Vec::new(), wait: None, exit_status: 0,
-            stdin: VecDeque::new(), stdin_eof: false, stdin_wait: None, notified: false,
+            cage: None, stdin: VecDeque::new(), stdin_eof: false, stdin_wait: None, notified: false,
             sig_act: vec![(0, 0, 0, 0); 65], sig_mask: 0, sig_pending: 0, mask_back: None, sig_from: [0; 65], cpu_exit: 0, child_cpu: 0, thread_cpu: 0, shm_maps: Vec::new(), big: Vec::new(),
         }
     }
@@ -616,18 +618,36 @@ fn cstr(cr3: u64, ptr: u64, max: usize) -> Option<String> {
     None
 }
 
-fn put(cr3: u64, ptr: u64, data: &[u8]) -> bool { memory::write_user(cr3, ptr, data) }
+/// Zugriff auf den Speicher eines Programms absichern. Im eigenen Systemaufruf lebt es sicher noch.
+/// Aus einem Kernel-Task (netzdienst, programmdienst) kann es inzwischen beendet sein, und seine
+/// Seiten gehoeren dann schon jemand anderem: also Sperre halten, solange kopiert wird.
+fn user_guard(cr3: u64) -> Option<Option<crate::sync::Guard<'static>>> {
+    let cur: u64;
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cur, options(nomem, nostack)) };
+    if cur & 0x000F_FFFF_FFFF_F000 == cr3 || proc::LOCK.held_by_me() { return Some(None); }
+    let g = proc::LOCK.lock();
+    if proc::cr3_live(cr3) { Some(Some(g)) } else { None }
+}
 
-fn get_bytes(cr3: u64, ptr: u64, len: usize) -> Option<Vec<u8>> {
-    if !memory::user_range_mapped(cr3, ptr, len as u64) { return None; }
+const COPY_STEP: usize = 64 * 1024; // so viel am Stueck, dann kurz die Sperre freigeben
+
+fn put(cr3: u64, ptr: u64, data: &[u8]) -> bool {
+    for (k, d) in data.chunks(COPY_STEP).enumerate() {
+        let Some(_g) = user_guard(cr3) else { return false };
+        let Some(a) = ptr.checked_add((k * COPY_STEP) as u64) else { return false };
+        if !memory::write_user(cr3, a, d) { return false; }
+    }
+    true
+}
+
+pub(crate) fn get_bytes(cr3: u64, ptr: u64, len: usize) -> Option<Vec<u8>> {
+    if ptr.checked_add(len as u64)? > memory::USER_BASE + memory::USER_SIZE { return None; }
+    { let _g = user_guard(cr3)?; if !memory::user_range_mapped(cr3, ptr, len as u64) { return None; } }
     // ueber die physischen Seiten lesen: klappt auch aus anderen Tasks (netzdienst)
-    let mut v = Vec::with_capacity(len);
-    let mut a = ptr;
-    while v.len() < len {
-        let phys = memory::user_page_phys(cr3, a)?;
-        let n = ((4096 - (a & 0xFFF)) as usize).min(len - v.len());
-        v.extend_from_slice(unsafe { core::slice::from_raw_parts(phys as *const u8, n) });
-        a += n as u64;
+    let mut v = vec![0u8; len];
+    for (k, d) in v.chunks_mut(COPY_STEP).enumerate() {
+        let _g = user_guard(cr3)?;
+        if !memory::read_user(cr3, ptr + (k * COPY_STEP) as u64, d) { return None; }
     }
     Some(v)
 }
@@ -748,6 +768,8 @@ fn proc_file(id: u32, path: &str) -> Option<Vec<u8>> {
     let (who, r) = r.split_once('/')?;
     let _g = proc::LOCK.lock();
     let pid = if who == "self" || who == "thread-self" { tgid(id) } else { who.parse().ok()? };
+    let c = cage_id(id);
+    if c != 0 && cage_id(pid) != c { return None; }
     let p = proc::find(pid)?;
     let s = p.linux.as_deref()?;
     // /proc/self/task/<Thread>/... wie der Prozess selbst
@@ -953,6 +975,8 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
             let t = if target == 0 || target == id as i64 { me } else if target < 0 { (-target) as u32 } else { target as u32 };
             let exists = { let _g = proc::LOCK.lock(); st(t).is_some() };
             if !exists { f.rax = err(3); return; } // ESRCH
+            // aus dem Kaefig heraus sind fremde Programme unerreichbar
+            { let _g = proc::LOCK.lock(); let c = cage_id(me); if c != 0 && cage_id(t) != c { f.rax = err(1); return; } }
             f.rax = 0;
             if sig == 0 { return; }
             if t == me {
@@ -1086,7 +1110,7 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
                 match at_path(id, dfd, &p) { Ok(x) => x, Err(e) => { f.rax = err(e); return; } }
             };
             if path == "/dev/ptmx" || path.starts_with("/dev/pts/") {
-                f.rax = pty_open(id, &path, flags);
+                f.rax = if cage_of(id).is_some() { err(ENOENT) } else { pty_open(id, &path, flags) };
                 return;
             }
             // /proc/self/fd/N oeffnen: dieselbe Datei unter neuer Nummer (z. B. nur zum Lesen)
@@ -1098,6 +1122,8 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
                 let ino = c.ino.clone();
                 c.desc = Desc::of(ino);
                 c.writable = flags & 3 != 0;
+                // im Kaefig: so darf aus "nur lesen" kein "schreiben" werden
+                if c.writable && c.path.starts_with('/') && s.cage.as_ref().map_or(false, |k| !k.writes(&c.path)) { f.rax = err(13); return; }
                 f.rax = add_fd_file(id, c).map_or(err(24), |fd| fd as u64);
                 return;
             }
@@ -1972,6 +1998,7 @@ fn syscall(f: &mut Frame, id: u32, cr3: u64) {
         }
         // prctl
         157 => f.rax = match a0 {
+            CAGE_NR => match cstr(cr3, a1, 8192) { Some(t) => cage_enter(id, &t), None => err(EFAULT) },
             1 | 4 | 38 | 15 => 0,          // PDEATHSIG, DUMPABLE, NO_NEW_PRIVS, SET_NAME
             3 | 23 => 1,                   // GET_DUMPABLE, CAPBSET_READ
             39 => 0,
@@ -2663,6 +2690,7 @@ fn fork(f: &mut Frame, id: u32, cr3: u64, flags: u64, newsp: u64, ptid: u64, cti
     cs.brk = s.brk;
     cs.free_ranges = s.free_ranges.clone();
     cs.big = s.big.clone();
+    cs.cage = s.cage.clone();
     cs.cwd = s.cwd.clone();
     cs.session = session;
     cs.pgid = if s.pgid != 0 { s.pgid } else { session };
@@ -3016,6 +3044,68 @@ fn pcache_forget(path: &str) {
     pcache(|c| c.retain(|k, _| k.0 != path));
 }
 
+// ------------------------------------------------------------------ Kaefig fuer Programme
+//
+// Ein Programm mit Kontakt zu fremden Inhalten (Firefox) sperrt sich vor dem Start selbst ein:
+// prctl(CAGE_NR, Liste) mit Zeilen "r /ordner" (nur lesen und starten) und "w /ordner" (lesen und
+// schreiben, aber nichts starten). Alles andere ist unsichtbar. Dazu: keine Server, keine fremden
+// Prozesse, kein X11, keine Terminals. Der Kernel setzt das durch; selbst ein vollstaendig
+// uebernommenes Programm kommt damit nicht an die uebrigen Dateien.
+
+pub const CAGE_NR: u64 = 0x524F_5354;
+struct Cage { id: u32, read: Vec<String>, write: Vec<String> }
+static CAGE_IDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+fn under(p: &str, dir: &str) -> bool { dir == "/" || p == dir || (p.starts_with(dir) && p.as_bytes().get(dir.len()) == Some(&b'/')) }
+impl Cage {
+    fn writes(&self, p: &str) -> bool { self.write.iter().any(|d| under(p, d)) }
+    fn reads(&self, p: &str) -> bool {
+        self.writes(p) || self.read.iter().any(|d| under(p, d)) || ["/proc", "/sys", "/dev"].iter().any(|d| under(p, d))
+    }
+    /// Lesbar oder ein Ordner auf dem Weg dorthin
+    fn sees(&self, p: &str) -> bool { self.reads(p) || self.read.iter().chain(&self.write).any(|d| under(d, p)) }
+    fn runs(&self, p: &str) -> bool { !self.writes(p) && self.read.iter().any(|d| under(p, d)) }
+}
+
+fn cage_of(id: u32) -> Option<Arc<Cage>> { let _g = proc::LOCK.lock(); st(id).and_then(|s| s.cage.clone()) }
+/// Kennung des Kaefigs, 0 = keiner (unter proc::LOCK)
+fn cage_id(id: u32) -> u32 { st(id).and_then(|s| s.cage.as_ref()).map_or(0, |c| c.id) }
+
+fn cage_enter(id: u32, text: &str) -> u64 {
+    let mut c = Cage { id: CAGE_IDS.fetch_add(1, Ordering::Relaxed), read: Vec::new(), write: Vec::new() };
+    for l in text.lines() {
+        let Some((k, p)) = l.split_once(' ') else { return err(EINVAL) };
+        if !p.starts_with('/') || c.read.len() + c.write.len() >= 64 { return err(EINVAL); }
+        let p = resolve("/", p);
+        match k { "r" => c.read.push(p), "w" => c.write.push(p), _ => return err(EINVAL) }
+    }
+    let _g = proc::LOCK.lock();
+    let Some(s) = st(id) else { return err(EINVAL) };
+    if s.cage.is_some() { return err(1); } // EPERM: nie wieder aendern
+    s.cage = Some(Arc::new(c));
+    0
+}
+
+/// Verbietet der Kaefig diesen Dateizugriff? Ergebnis = Fehlernummer
+fn cage_denies(pid: u32, op: &Op) -> Option<u64> {
+    let c = cage_of(pid)?;
+    // unsichtbar -> "gibt es nicht", sichtbar, aber geschuetzt -> "kein Recht"
+    let see = |p: &str| if c.sees(p) { None } else { Some(err(ENOENT)) };
+    let change = |p: &str| if c.writes(p) { None } else if c.sees(p) { Some(err(13)) } else { Some(err(ENOENT)) };
+    match op {
+        Op::Open { path, flags, .. } => if flags & (3 | 0x40 | 0x200) != 0 { change(path) } else { see(path) },
+        Op::Stat { path, .. } | Op::Statx { path, .. } | Op::Chdir(path) => see(path),
+        Op::Mkdir(p) => if c.sees(p) && crate::fs::is_dir(p) { Some(err(EEXIST)) } else { change(p) },
+        Op::Unlink(p) => change(p),
+        // Ein Verweis ist bei RostFS eine Kopie: Quelle lesen, Ziel schreiben
+        Op::Link(a, b) => if c.reads(a) { change(b) } else { Some(err(ENOENT)) },
+        Op::Rename { from, to, .. } => change(from).or_else(|| change(to)),
+        Op::Exec { path, .. } => if c.runs(path) || (path == "/bin/sh" && c.runs("/bin/bash")) { None } else if c.sees(path) { Some(err(13)) } else { Some(err(ENOENT)) },
+        // Sichern bereits geoeffneter Dateien: beim Oeffnen geprueft
+        Op::Flush { .. } | Op::FlushExit { .. } | Op::Sync(_) | Op::StatFs { .. } => None,
+    }
+}
+
 fn system_path(p: &str) -> bool { p == "/system" || p.starts_with("/system/") }
 
 /// Laeuft im Kernel-Task "programmdienst": Dateisystem-Zugriffe fuer Linux-Programme
@@ -3046,6 +3136,7 @@ fn serve(pid: u32, cr3: u64, op: Op) -> u64 {
         Op::Stat { .. } | Op::Statx { .. } | Op::StatFs { .. } => false,
     };
     if blocked { return err(13); } // EACCES
+    if let Some(e) = cage_denies(pid, &op) { return e; }
     match op {
         Op::Open { path, flags, dirfd_ok } => {
             if !dirfd_ok { return err(ENOSYS); }
@@ -3070,7 +3161,11 @@ fn serve(pid: u32, cr3: u64, op: Op) -> u64 {
             let mut fl = if is_dir {
                 if acc != 0 { return err(EISDIR); }
                 let mut entries = vec![(String::from("."), true), (String::from(".."), true)];
-                if let Ok(list) = crate::fs::list(&path) { for e in list { entries.push((e.name, e.dir)); } }
+                if let Ok(list) = crate::fs::list(&path) { 
+                    let cage = cage_of(pid);
+                    let at = if path == "/" { "" } else { path.as_str() };
+                    for e in list { if cage.as_ref().map_or(true, |c| c.sees(&format!("{}/{}", at, e.name))) { entries.push((e.name, e.dir)); } }
+                 }
                 OpenFile { kind: Kind::Dir, path: path.clone(), writable: false, append: false, cloexec: false, entries, desc: Desc::new(Arc::new(Vec::new()), false) }
             } else {
                 if want_dir { return err(if exists { ENOTDIR } else { ENOENT }); }
@@ -3243,6 +3338,7 @@ fn exec(pid: u32, cr3: u64, mut path: String, mut argv: Vec<String>, envp: Vec<S
         nargv.extend(argv.into_iter().skip(1));
         argv = nargv;
         path = interp;
+        if system_path(&path) || cage_of(pid).map_or(false, |c| !c.runs(&path)) { return err(13); }
         let Ok(d) = crate::fs::read_shared(&path) else { return err(ENOENT) };
         data = d;
     }
@@ -3832,6 +3928,7 @@ fn sock_syscall(f: &mut Frame, id: u32, cr3: u64, nr: u64, a: [u64; 6]) -> bool 
             let Some((si, s)) = sock_of(id, a0) else { f.rax = err(88); return true };
             if !s.tcp || s.connected { f.rax = err(95); return true; }
             if s.listening { f.rax = 0; return true; }
+            if cage_of(id).is_some() { f.rax = err(13); return true; } // Kaefig: keine Server
             let port = if s.bound != 0 { s.bound } else { NEXT_UDP.fetch_add(1, Ordering::Relaxed) };
             if !crate::net::sock_listen(port) { f.rax = err(98); return true; } // EADDRINUSE
             let _g = proc::LOCK.lock();
@@ -3928,6 +4025,8 @@ struct UnixSock {
     peer_pid: u32,
     /// Art: 1 Datenstrom, 2 Datagramme, 5 Nachrichten der Reihe nach
     ty: u8,
+    /// Kaefig, in dem der Name vergeben wurde (0 = keiner)
+    cage: u32,
 }
 
 static mut UNIXS: Vec<Option<UnixSock>> = Vec::new();
@@ -3952,7 +4051,7 @@ fn new_unix(conn: Option<(usize, usize)>, nonblock: bool, peer: u32, ty: u64) ->
     let v = unixs();
     let i = v.iter().position(|e| e.is_none()).unwrap_or(v.len());
     if i == v.len() { v.push(None); }
-    v[i] = Some(UnixSock { refs: 1, nonblock, conn, name: None, listening: false, backlog: VecDeque::new(), peer_pid: peer, ty: (ty & 0xF) as u8 });
+    v[i] = Some(UnixSock { refs: 1, nonblock, conn, name: None, listening: false, backlog: VecDeque::new(), peer_pid: peer, ty: (ty & 0xF) as u8, cage: 0 });
     i
 }
 
@@ -4189,8 +4288,11 @@ fn unix_syscall(f: &mut Frame, id: u32, cr3: u64, nr: u64, u: usize, a: [u64; 6]
         49 => {
             let Some(name) = unix_name(cr3, a1, a2) else { f.rax = err(EINVAL); return true };
             let _g = proc::LOCK.lock();
+            // im Kaefig nur Namen im eigenen Bereich (sonst koennte es sich als Fensterdienst ausgeben)
+            if st(id).and_then(|s| s.cage.as_ref()).map_or(false, |c| !name.starts_with('/') || !c.writes(&resolve("/", &name))) { f.rax = err(13); return true; }
+            let cage = cage_id(id);
             if unixs().iter().flatten().any(|x| x.name.as_deref() == Some(name.as_str())) { f.rax = err(98); return true; } // EADDRINUSE
-            if let Some(Some(x)) = unixs().get_mut(u) { x.name = Some(name); }
+            if let Some(Some(x)) = unixs().get_mut(u) { x.name = Some(name); x.cage = cage; }
             f.rax = 0;
         }
         // listen
@@ -4205,6 +4307,9 @@ fn unix_syscall(f: &mut Frame, id: u32, cr3: u64, nr: u64, u: usize, a: [u64; 6]
             let Some(li) = unixs().iter().position(|x| x.as_ref().map_or(false, |x| x.listening && x.name.as_deref() == Some(name.as_str()))) else {
                 f.rax = err(111); return true; // ECONNREFUSED
             };
+            // im Kaefig: nur die Fensterverwaltung und eigene Dienste, kein X11 (dort liest jeder alle Tasten mit)
+            let c = cage_id(id);
+            if c != 0 && name != "/run/wayland-0" && unixs()[li].as_ref().map_or(0, |l| l.cage) != c { f.rax = err(13); return true; }
             let ty = unixs()[li].as_ref().map_or(1, |l| l.ty) as u64;
             let (c2s, s2c) = (new_sock_pipe(ty), new_sock_pipe(ty));
             let me = tgid(id);

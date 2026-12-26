@@ -94,6 +94,11 @@ pub fn init(tpms: u64) -> u32 {
     code[50..54].copy_from_slice(&((base + 64) as u32).to_le_bytes());
     code[56..60].copy_from_slice(&((base + long_off) as u32).to_le_bytes());
 
+    // EFER fuer die anderen Kerne: ohne NX waeren unsere Seitentabellen dort ungueltig
+    let efer: u16 = 0x100 | if crate::memory::NX_ON.load(Ordering::Relaxed) { 0x800 } else { 0 };
+    code[62..64].copy_from_slice(&efer.to_le_bytes());
+    crate::memory::low_page_exec(base, true); // nur fuer den Start der Kerne ausfuehrbar
+
     let mut next = 1usize;
     for &apic in madt.cpus.iter() {
         if apic == bsp_apic || next >= MAX_CPUS { continue; }
@@ -135,6 +140,7 @@ pub fn init(tpms: u64) -> u32 {
         }
         if ok { next += 1; }
     }
+    crate::memory::low_page_exec(base, false);
     CPU_COUNT.store(next as u32, Ordering::Relaxed);
     next as u32
 }

@@ -17,6 +17,7 @@ gdtbase:  dd 0          ; Offset 50: lineare Adresse der GDT (vom Kernel eingetr
           dw 0
 farjmp:   dd 0          ; Offset 56: lineare Adresse von long64 (vom Kernel eingetragen)
           dw 0x08
+eferv:    dw 0x100       ; Offset 62: EFER-Bits (der Kernel ergaenzt NX)
     times 64 - ($ - $$) db 0
 gdt:                    ; Offset 64
     dq 0
@@ -36,7 +37,7 @@ start:
     mov cr3, eax
     mov ecx, 0xC0000080
     rdmsr
-    or eax, (1 << 8)                          ; Long Mode
+    or ax, [eferv]                            ; Long Mode + NX (wie der Hauptkern)
     wrmsr
     mov eax, cr0
     ; Nach INIT ist der Cache aus (CD, NW): einschalten, sonst laeuft der Kern vielfach langsamer.

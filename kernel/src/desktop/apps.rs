@@ -504,6 +504,8 @@ impl Terminal {
                 for l in [
                     "info        Systeminformationen",
                     "speicher    RAM, Seiten und Heap",
+                    "freigabe    Firewall: 'freigabe 8080' öffnet einen Port, nochmal schließt ihn",
+                    "sicherheit  Schutzfunktionen anzeigen und ausprobieren",
                     "tasks       laufende Tasks",
                     "zeit        Datum und Uhrzeit",
                     "echo TEXT   Text ausgeben",
@@ -539,6 +541,24 @@ impl Terminal {
                 let up = ticks() / 1000;
                 self.print(&format!("Laufzeit {}:{:02}:{:02}", up / 3600, up / 60 % 60, up % 60));
             }
+            "freigabe" | "firewall" => {
+                match arg.map(|a| a.trim().parse::<u16>()) {
+                    Some(Ok(p)) if p != 0 => {
+                        let on = !crate::net::port_open(p);
+                        crate::net::set_port_open(p, on);
+                        self.print(&if on { format!("Port {} ist jetzt aus dem Netzwerk erreichbar (bis zum Neustart).", p) } else { format!("Port {} ist wieder geschlossen.", p) });
+                    }
+                    Some(_) => self.print("So geht es: freigabe 8080"),
+                    None => {}
+                }
+                let o = crate::net::open_ports();
+                if o.is_empty() { self.print("Firewall: von außen ist kein Port erreichbar."); }
+                else { self.print(&format!("Firewall: von außen erreichbar: {}", o.iter().map(|p| format!("{}", p)).collect::<alloc::vec::Vec<_>>().join(", "))); }
+                use core::sync::atomic::Ordering::Relaxed;
+                self.print(&format!("Abgewiesen seit dem Start: {} fremde Zugriffe, {} gefälschte Absender, {} beschädigte Pakete",
+                    crate::net::BLOCKED.load(Relaxed), crate::net::SPOOFED.load(Relaxed), crate::net::BAD_SUM.load(Relaxed)));
+            }
+            "sicherheit" => for l in crate::security::report() { self.print(&l); },
             "speicher" | "mem" => {
                 let m = memory::stats();
                 self.print(&format!("Frei:           {} MiB von {} MiB", (m.frames_free * 4) >> 10, (m.frames_total * 4) >> 10));

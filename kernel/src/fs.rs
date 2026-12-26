@@ -516,6 +516,12 @@ pub fn mount() -> Result<usize, &'static str> {
         }
     }
     let (slot, (generation, blocks, cat, clen, raw_len, ccrc, label)) = best.ok_or("Kein RostFS")?;
+    // Alle Angaben pruefen, bevor sie benutzt werden: der Datentraeger kann manipuliert sein
+    let v = vol()?;
+    let on_disk = |e: (u64, u32)| e.0 >= DATA_START && e.0.checked_add(e.1 as u64).map_or(false, |end| end <= blocks);
+    if blocks < 64 || blocks > v.sectors / SPB || !on_disk(cat) { return Err("Superblock beschädigt"); }
+    // LZ4 kann hoechstens auf das 255-fache wachsen
+    if clen > cat.1 as u64 * BS as u64 || raw_len > clen * 255 + 64 || cat.1 as u64 * BS as u64 > 256 << 20 || raw_len > 1 << 30 { return Err("Katalog beschädigt (Größe)"); }
     let mut buf = vec![0u8; cat.1 as usize * BS];
     disk_read(cat.0, &mut buf)?;
     buf.truncate(clen as usize);
@@ -557,6 +563,10 @@ pub fn mount() -> Result<usize, &'static str> {
             let mut extents = Vec::new();
             for _ in 0..ne { extents.push((r.u64()?, r.u32()?)); }
             let inline = if flags & F_INLINE != 0 { r.take(stored as usize)?.to_vec() } else { Vec::new() };
+            if !path.starts_with('/') || extents.iter().any(|&x| !on_disk(x)) { return None; }
+            // Groesse muss zum belegten Platz passen (sonst reserviert ein Lesen beliebig viel Speicher)
+            let room = if flags & F_INLINE != 0 { inline.len() as u64 } else { extents.iter().map(|x| x.1 as u64 * BS as u64).sum() };
+            if stored > room || size > stored.saturating_mul(255) + 64 { return None; }
             Some(Entry { path, dir, flags, size, stored, crc, mtime, extents, inline })
         })().ok_or("Katalog beschädigt")?;
         for &x in &e.extents { fs.mark_ext(x, true); }

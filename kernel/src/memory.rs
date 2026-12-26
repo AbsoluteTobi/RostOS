@@ -304,7 +304,63 @@ unsafe fn next_level(table: u64, idx: u64) -> u64 {
 unsafe fn map_2m(pml4: u64, virt: u64, phys: u64) {
     let pdpt = next_level(pml4, (virt >> 39) & 511);
     let pd = next_level(pdpt, (virt >> 30) & 511);
-    *(pd as *mut u64).add(((virt >> 21) & 511) as usize) = phys | PRESENT | WRITABLE | HUGE;
+    // Daten sind auch fuer den Kernel nie ausfuehrbar; sein eigener Code bekommt eigene Seiten (protect_kernel)
+    *(pd as *mut u64).add(((virt >> 21) & 511) as usize) = phys | PRESENT | WRITABLE | HUGE | nx();
+}
+
+fn nx() -> u64 { if NX_ON.load(Ordering::Relaxed) { NX_BIT } else { 0 } }
+
+/// Eintrag der 4-KiB-Seite im Kernel-Bereich; eine 2-MiB-Seite wird dafuer aufgeteilt
+unsafe fn kernel_pte(pml4: u64, virt: u64) -> *mut u64 {
+    let pdpt = next_level(pml4, (virt >> 39) & 511);
+    let pd = next_level(pdpt, (virt >> 30) & 511);
+    let e = (pd as *mut u64).add(((virt >> 21) & 511) as usize);
+    if *e & HUGE != 0 {
+        let old = *e;
+        let pt = new_table() as *mut u64;
+        for i in 0..512u64 { *pt.add(i as usize) = (old & !HUGE) + i * PAGE; }
+        *e = pt as u64 | PRESENT | WRITABLE;
+    }
+    ((*e & ADDR_MASK) as *mut u64).add(((virt >> 12) & 511) as usize)
+}
+
+extern "C" {
+    static __rodata_start: u8;
+    static __data_start: u8;
+}
+
+/// Kernel gegen sich selbst schuetzen (vor dem Einschalten der Tabellen aufrufen):
+/// Code nur lesen + ausfuehren, Konstanten und IDT nur lesen, alles andere nie ausfuehren.
+/// Das gilt auch fuer die zweite Einblendung desselben Speichers. Seite 0 fehlt: Zugriffe
+/// ueber einen Nullzeiger fallen sofort auf.
+unsafe fn protect_kernel(pml4: u64, kernel_base: u64) {
+    const TEXT: u64 = 0x10_0000;
+    let (ro, data) = (addr_of!(__rodata_start) as u64, addr_of!(__data_start) as u64);
+    let idt = crate::idt::table_addr();
+    // wo derselbe Speicher noch einmal zu sehen ist
+    let alias = if kernel_base == 0 { LOW_ALIAS } else { kernel_base };
+    let mut v = TEXT;
+    while v < data {
+        let e = kernel_pte(pml4, v);
+        *e &= !WRITABLE;
+        if v < ro { *e &= !NX_BIT; }
+        *kernel_pte(pml4, alias + v) &= !WRITABLE;
+        v += PAGE;
+    }
+    *kernel_pte(pml4, idt) &= !WRITABLE;
+    *kernel_pte(pml4, alias + idt) &= !WRITABLE;
+    *kernel_pte(pml4, 0) = 0;
+}
+
+/// Startseite der weiteren Kerne (unter 1 MiB) kurz ausfuehrbar machen
+pub fn low_page_exec(va: u64, on: bool) {
+    if va >= MIB { return; }
+    let _g = PAGING_LOCK.lock();
+    unsafe {
+        let e = kernel_pte(PML4, va);
+        if on { *e &= !NX_BIT; } else { *e |= nx(); }
+    }
+    invlpg(va);
 }
 
 /// PAT-Eintrag 1 auf Write-Combining stellen (auf JEDEM Kern gleich aufrufen).
@@ -371,7 +427,10 @@ pub unsafe fn init_paging() {
             a += 2 * MIB;
         }
     }
+    protect_kernel(pml4, bi.kernel_base);
     core::arch::asm!("mov cr3, {}", "wbinvd", in(reg) pml4, options(nostack));
+    // Schreibschutz gilt auch fuer den Kernel (WP)
+    core::arch::asm!("mov {t}, cr0", "or {t}, 0x10000", "mov cr0, {t}", t = out(reg) _, options(nostack));
     PML4 = pml4;
     MAPPED_TOP = map_top;
     for e in entries() {
@@ -761,6 +820,19 @@ pub fn user_range_mapped(pml4: u64, va: u64, len: u64) -> bool {
     true
 }
 
+/// Bytes aus dem Speicher eines Programms lesen (ueber die physischen Seiten)
+pub fn read_user(pml4: u64, va: u64, out: &mut [u8]) -> bool {
+    let mut done = 0usize;
+    while done < out.len() {
+        let a = va + done as u64;
+        let Some(phys) = user_page_phys(pml4, a) else { return false };
+        let n = ((PAGE - (a & 0xFFF)) as usize).min(out.len() - done);
+        unsafe { core::ptr::copy_nonoverlapping(phys as *const u8, out.as_mut_ptr().add(done), n) };
+        done += n;
+    }
+    true
+}
+
 /// Bytes in den Speicher eines Programms schreiben (ueber die physischen Seiten)
 pub fn write_user(pml4: u64, va: u64, data: &[u8]) -> bool {
     let mut done = 0usize;
@@ -1131,7 +1203,7 @@ pub fn handle_page_fault(addr: u64, error: u64) -> Result<(), &'static str> {
         let Some(f) = direct.or_else(reserve_pop) else { return Err("Kein freier Speicher") };
         crate::mem::memset(f as *mut u8, 0, PAGE as usize);
         let pt = (*addr_of!(STACK_PT))[slot] as *mut u64;
-        *pt.add(idx) = f | PRESENT | WRITABLE;
+        *pt.add(idx) = f | PRESENT | WRITABLE | nx();
         invlpg(addr & !(PAGE - 1));
     }
     STACK_PAGES[slot].fetch_add(1, Ordering::Relaxed);
