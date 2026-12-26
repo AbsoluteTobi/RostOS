@@ -3,6 +3,9 @@
 Lies diese Datei zuerst. Sie erklärt, **warum** es RostOS gibt, was **nicht verhandelbar** ist
 und wie man daran arbeitet, ohne etwas kaputt zu machen.
 
+**Danach `UEBERGABE.md` lesen:** aktueller Stand, offene Fehler und der nächste Auftrag
+(RostOS lokal in VirtualBox testen).
+
 ## Worum es geht (Intention)
 
 RostOS ist ein **eigenes Betriebssystem, komplett in Rust, mit eigenem Kernel** –
