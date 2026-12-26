@@ -271,11 +271,12 @@ pub fn auto_mount() -> String {
         }
     }
     // Keine freie Platte: Dateisystem im Arbeitsspeicher (alles laeuft, ist aber nach
-    // dem Ausschalten weg). Groesse: ein Achtel des freien RAMs, 32-256 MiB.
+    // dem Ausschalten weg). Groesse: hoechstens die Haelfte des freien RAMs; belegt wird nur,
+    // was wirklich beschrieben ist.
     let free = crate::memory::stats().frames_free * 4096;
-    let size = ((free / 8).clamp(32 << 20, 256 << 20) as usize) & !(1024 * 1024 - 1);
-    if let Some(dev) = blk::new_ram(size >> 20) {
-        blk::add(dev);
+    let size = ((free / 2).clamp(32 << 20, 16 << 30) as usize) & !(1024 * 1024 - 1);
+    {
+        blk::add(blk::new_ram(size >> 20));
         let i = blk::count() - 1;
         set_volume(Some(Volume { disk: i, base: 0, sectors: (size / 512) as u64 }));
         if format("RAM-Dateien").is_ok() {

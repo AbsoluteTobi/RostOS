@@ -222,6 +222,7 @@ fn kmain(info: &BootInfo) -> ! {
         blk::add(blk::Dev::Nvme(d));
     }
     log.add(sfmt!("{}", fs::auto_mount()));
+    let _ = fs::mkdir("/tmp");
     let n = fs::clear_tmp();
     if n > 0 { log.add(sfmt!("/tmp geleert ({} Einträge)", n)); }
     let n = proc::install_bundled();

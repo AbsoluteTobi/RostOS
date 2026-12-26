@@ -370,13 +370,17 @@ RostOS-Kernel beantwortet ihre Systemaufrufe so, wie Linux es tun würde (ähnli
 - **Neu in 0.9.44: Firefox.** Startmenü → LINUX → **Firefox**. Beim ersten Start lädt RostOS
   Firefox ESR und seine Bibliotheken von conda-forge (rund 160 MB), prüft jede Datei gegen eine
   SHA-256-Summe aus dem Image und richtet alles in `/usr/lib/firefox` ein (rund 410 MB).
-  Nötig: Internet per Kabel, eine RostFS-Platte mit 900 MB frei, besser 4 GB RAM oder mehr.
+  Nötig: Internet per Kabel, 900 MB frei auf der RostFS-Platte, 4 GB RAM oder mehr. Ohne Platte
+  (nur USB-Stick) geht es ab 8 GB RAM im Arbeitsspeicher – nach dem Ausschalten ist es weg.
   Bricht das Laden ab, einfach noch einmal starten. Profil: `/home/.firefox`, Downloads:
   `/home/Downloads`. Paketliste neu erzeugen: `tools/firefox-liste.py`.
   Grenzen: Software-Darstellung (kein Grafiktreiber), kein Ton, Oberfläche englisch,
   **Firefox-Sandbox aus** (RostOS hat noch keinen seccomp-Filter) – Firefox weist selbst darauf hin.
   Dafür neu im Fenstermanager: Unterflächen, Menüs (`xdg_popup`), Zwischenablage zwischen
   Wayland-Programmen, rechte/mittlere Maustaste, nur geänderte Bereiche werden neu gezeichnet.
+- **0.9.44:** Das RAM-Dateisystem darf bis zur Hälfte des freien Speichers wachsen und belegt nur,
+  was wirklich gespeichert ist (vorher starr 32–256 MiB). Neu: Dateisperren (`fcntl`, `flock`),
+  `waitid`, `/dev/urandom`, `/dev/zero`.
 - **0.9.44, Korrekturen:** `rename` ersetzt eine vorhandene Datei in einem Schritt (so speichern
   die meisten Programme) und beachtet Ordner-Handles (`mv datei ordner/` legte Dateien im
   falschen Ordner ab); `statfs` konnte das System abstürzen lassen; die Zusatzkerne liefen mit

@@ -2,8 +2,9 @@
 # Startet Firefox (beim ersten Mal wird es eingerichtet)
 FF=/usr/lib/firefox
 if [ ! -f "$FF/rostos-version" ]; then
-  # aus dem Startmenue gibt es kein Terminal: eines oeffnen, damit man den Fortschritt sieht
-  if [ -t 1 ]; then /bin/firefox-installieren; else /bin/weston-terminal --shell=/bin/firefox-installieren; fi
+  # immer in einem eigenen Fenster: aus dem Startmenue gestartet gibt es sonst nichts zu sehen
+  # (und "test -t" hilft nicht, die Ausgabe sieht auch dort wie ein Terminal aus)
+  /bin/weston-terminal --shell=/bin/firefox-installieren
   [ -f "$FF/rostos-version" ] || exit 1
 fi
 export HOME=/home

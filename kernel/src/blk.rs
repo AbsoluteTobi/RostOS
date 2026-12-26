@@ -19,17 +19,11 @@ pub enum Dev {
 /// RAM-Laufwerk in Stuecken zu 1 MiB (grosse zusammenhaengende Bloecke gibt es nicht)
 pub const RAM_CHUNK_SHIFT: usize = 20;
 
-/// RAM-Laufwerk mit `mib` MiB anlegen (None, wenn der Speicher nicht reicht)
-pub fn new_ram(mib: usize) -> Option<Dev> {
-    let mut v = Vec::new();
-    for _ in 0..mib {
-        let mut c = Vec::new();
-        if c.try_reserve_exact(1 << RAM_CHUNK_SHIFT).is_err() { return None; }
-        c.resize(1 << RAM_CHUNK_SHIFT, 0);
-        v.push(c);
-    }
-    Some(Dev::Ram(v))
-}
+/// So viel Arbeitsspeicher laesst das RAM-Laufwerk immer fuer Programme uebrig
+const RAM_KEEP: u64 = 128 << 20;
+
+/// RAM-Laufwerk mit `mib` MiB anlegen. Belegt wird erst, was beschrieben ist (leeres Stueck = Nullen).
+pub fn new_ram(mib: usize) -> Dev { Dev::Ram((0..mib).map(|_| Vec::new()).collect()) }
 
 #[derive(Clone)]
 pub struct Info {
@@ -51,7 +45,7 @@ impl Dev {
                     let o = (lba as usize + k) * 512;
                     let c = m.get(o >> RAM_CHUNK_SHIFT).ok_or("außerhalb des RAM-Laufwerks")?;
                     let i = o & ((1 << RAM_CHUNK_SHIFT) - 1);
-                    sec.copy_from_slice(&c[i..i + sec.len()]);
+                    if c.is_empty() { sec.fill(0); } else { sec.copy_from_slice(&c[i..i + sec.len()]); }
                 }
                 Ok(())
             }
@@ -67,6 +61,11 @@ impl Dev {
                     let o = (lba as usize + k) * 512;
                     let c = m.get_mut(o >> RAM_CHUNK_SHIFT).ok_or("außerhalb des RAM-Laufwerks")?;
                     let i = o & ((1 << RAM_CHUNK_SHIFT) - 1);
+                    if c.is_empty() {
+                        if sec.iter().all(|&b| b == 0) { continue; }
+                        if crate::memory::stats().frames_free * 4096 < RAM_KEEP || c.try_reserve_exact(1 << RAM_CHUNK_SHIFT).is_err() { return Err("Arbeitsspeicher voll"); }
+                        c.resize(1 << RAM_CHUNK_SHIFT, 0);
+                    }
                     c[i..i + sec.len()].copy_from_slice(sec);
                 }
                 Ok(())
@@ -77,14 +76,24 @@ impl Dev {
         match self { Dev::Ahci(d) => d.flush(), Dev::Nvme(d) => d.flush(), Dev::Usb(d) => d.flush(), Dev::Ram(_) => Ok(()) }
     }
     pub fn trim(&mut self, ranges: &[(u64, u64)]) -> Result<(), &'static str> {
-        match self { Dev::Ahci(d) => d.trim(ranges), Dev::Nvme(d) => d.trim(ranges), Dev::Usb(_) | Dev::Ram(_) => Ok(()) }
+        match self { Dev::Ahci(d) => d.trim(ranges), Dev::Nvme(d) => d.trim(ranges), Dev::Usb(_) => Ok(()),
+            // ganz freie Stuecke zurueckgeben
+            Dev::Ram(m) => {
+                for &(start, n) in ranges {
+                    let (a, b) = (start as usize * 512, (start + n) as usize * 512);
+                    let one = (1 << RAM_CHUNK_SHIFT) - 1;
+                    for c in (a + one) >> RAM_CHUNK_SHIFT..b >> RAM_CHUNK_SHIFT { if let Some(c) = m.get_mut(c) { *c = Vec::new(); } }
+                }
+                Ok(())
+            }
+        }
     }
     pub fn info(&self) -> Info {
         match self {
             Dev::Ahci(d) => Info { kind: "SATA", model: d.model.clone(), sectors: d.sectors, trim: d.trim, port: d.port_no },
             Dev::Nvme(d) => Info { kind: "NVMe", model: d.model.clone(), sectors: d.sectors, trim: d.trim, port: d.nsid },
             Dev::Usb(d) => Info { kind: "USB", model: d.model.clone(), sectors: d.sectors, trim: false, port: d.id as u32 },
-            Dev::Ram(m) => Info { kind: "RAM", model: String::from("Arbeitsspeicher-Laufwerk"), sectors: ((m.len() as u64) << RAM_CHUNK_SHIFT) / 512, trim: false, port: 0 },
+            Dev::Ram(m) => Info { kind: "RAM", model: String::from("Arbeitsspeicher-Laufwerk"), sectors: ((m.len() as u64) << RAM_CHUNK_SHIFT) / 512, trim: true, port: 0 },
         }
     }
 }
