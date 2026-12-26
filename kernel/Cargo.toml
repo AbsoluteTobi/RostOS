@@ -1,0 +1,34 @@
+[package]
+name = "rostos-kernel"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# HTTPS: TLS 1.2/1.3 mit Zertifikatspruefung (reines Rust, ohne Standardbibliothek)
+rustls = { version = "0.23", default-features = false, features = ["tls12"] }
+rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["alloc", "tls12"] }
+webpki-roots = "0.26"
+# gzip/deflate fuer HTTP
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+# Bilder fuer den Browser
+zune-png = { version = "0.4", default-features = false }
+zune-jpeg = { version = "0.4", default-features = false }
+zune-core = { version = "0.4", default-features = false }
+# Schrift-Rasterer fuer die Proportionalschrift (Inter)
+fontdue = { version = "0.9", default-features = false, features = ["hashbrown"] }
+font8x8 = { version = "0.3", default-features = false }
+libm = "0.2"
+# Pruefsumme fuer Updates
+sha2 = { version = "0.10", default-features = false }
+lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-encode", "safe-decode", "checked-decode"] }
+noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "bold", "size_16", "size_20", "size_24", "size_32", "unicode-basic-latin", "unicode-latin-1-supplement"] }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = false
+
+[profile.dev]
+panic = "abort"

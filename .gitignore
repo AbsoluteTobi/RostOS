@@ -1,0 +1,5 @@
+# Build-Ausgaben (entstehen mit ./build.sh)
+/build/
+target/
+*.img
+*.iso
